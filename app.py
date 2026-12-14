@@ -536,6 +536,8 @@ def load_settings():
         "naver_enabled": True,
         # Gemini 자체 Google 검색(grounding) — 종목마다 Gemini 호출이 1회 늘어나므로 기본 꺼짐
         "gemini_search_enabled": False,
+        # 글로벌 지수 뉴스 검색 + Gemini 지수 분석 — 기본 꺼짐 (지수 등락 수치는 항상 표시)
+        "market_news_enabled": False,
         "auto_schedule_enabled": False,
         "auto_schedule_time": "09:00",
     }
@@ -979,7 +981,7 @@ def update_settings():
                 settings["gmail_max_emails"] = val
         except (TypeError, ValueError):
             pass
-    for key in ["yahoo_finance_enabled", "newsapi_enabled", "google_cse_enabled", "naver_enabled", "gemini_search_enabled"]:
+    for key in ["yahoo_finance_enabled", "newsapi_enabled", "google_cse_enabled", "naver_enabled", "gemini_search_enabled", "market_news_enabled"]:
         if key in data:
             settings[key] = bool(data[key])
     if "auto_schedule_enabled" in data:
@@ -1414,21 +1416,14 @@ def get_market_indices():
     if target_date is None:
         target_date = get_kst_today()
 
+    settings = load_settings()
     if not model:
-        settings = load_settings()
         model = settings.get("gemini_model", DEFAULT_GEMINI_MODEL)
 
     indices_data = fetch_all_market_indices(target_date)
     trade_date = next((idx["date"] for idx in indices_data if idx.get("date")), str(target_date))
-    news_date_kst = str(target_date)  # News uses KST (user-selected date)
 
-    articles_by_region = {}
-    for region in MARKET_NEWS_REGIONS:
-        articles = search_market_news_for_region(region, news_date_kst, target_date)
-        if articles:
-            articles_by_region[region] = articles
-
-    analysis = analyze_market_indices_with_gemini(indices_data, articles_by_region, model=model)
+    articles_by_region, analysis = search_market_news_and_analyze(indices_data, target_date, model=model, settings=settings)
 
     return jsonify({
         "indices": indices_data,
@@ -1537,19 +1532,12 @@ def analyze_stream():
             yield f"data: {json.dumps({'type': 'progress', 'message': '글로벌 지수 수집 중...'})}\n\n"
             indices_data = fetch_all_market_indices(target_date)
             trade_date_for_market = next((idx["date"] for idx in indices_data if idx.get("date")), str(target_date))
-            # News date uses KST (user-selected date) — the earliest timezone, so
-            # articles for all regions are most likely to be available.
-            news_date_kst = str(target_date)
-
-            yield f"data: {json.dumps({'type': 'progress', 'message': '글로벌 지수 뉴스 검색 중...'})}\n\n"
-            articles_by_region = {}
-            for region in MARKET_NEWS_REGIONS:
-                arts = search_market_news_for_region(region, news_date_kst, target_date)
-                if arts:
-                    articles_by_region[region] = arts
-
-            yield f"data: {json.dumps({'type': 'progress', 'message': '글로벌 지수 Gemini 분석 중...'})}\n\n"
-            market_analysis = analyze_market_indices_with_gemini(indices_data, articles_by_region, model=model)
+            # 지수 뉴스 검색 + Gemini 지수 분석 — 설정에서 켠 경우에만 (기본 꺼짐)
+            market_settings = load_settings()
+            if market_settings.get("market_news_enabled", False):
+                yield f"data: {json.dumps({'type': 'progress', 'message': '글로벌 지수 뉴스 검색 및 Gemini 분석 중...'})}\n\n"
+            articles_by_region, market_analysis = search_market_news_and_analyze(
+                indices_data, target_date, model=model, settings=market_settings)
 
             articles_by_region_slim = {
                 region: [{"title": a["title"], "link": a.get("link", ""), "source": a.get("source", ""), "date": a.get("date", "")} for a in arts[:5]]
@@ -1941,6 +1929,26 @@ def fetch_all_market_indices(target_date=None):
             "is_closed": data.get("is_closed", False),
         })
     return results
+
+
+def search_market_news_and_analyze(indices_data, target_date, model=None, settings=None):
+    """Search news for each market region and let Gemini summarize the index moves.
+
+    Off by default (settings "market_news_enabled"): then nothing is searched and no Gemini
+    call is made — the index numbers are still shown, only the news-based analysis is skipped.
+    Returns (articles_by_region, analysis_text).
+    """
+    settings = settings if settings is not None else load_settings()
+    if not settings.get("market_news_enabled", False):
+        return {}, ""
+    news_date_kst = str(target_date)  # News uses KST (user-selected date)
+    articles_by_region = {}
+    for region in MARKET_NEWS_REGIONS:
+        arts = search_market_news_for_region(region, news_date_kst, target_date)
+        if arts:
+            articles_by_region[region] = arts
+    analysis = analyze_market_indices_with_gemini(indices_data, articles_by_region, model=model)
+    return articles_by_region, analysis
 
 
 def search_market_news_for_region(region, trade_date, target_date=None):
@@ -2650,14 +2658,8 @@ def run_scheduled_analysis(target_date=None):
         logger.info("Fetching market indices...")
         indices_data = fetch_all_market_indices(target_date)
         trade_date_str = next((i["date"] for i in indices_data if i.get("date")), str(target_date))
-        # News date uses KST (target_date) — earliest timezone, so articles are most likely available
-        news_date_kst = str(target_date)
-        articles_by_region = {}
-        for region in MARKET_NEWS_REGIONS:
-            arts = search_market_news_for_region(region, news_date_kst, target_date)
-            if arts:
-                articles_by_region[region] = arts
-        market_analysis = analyze_market_indices_with_gemini(indices_data, articles_by_region, model=model)
+        # 지수 뉴스 검색 + Gemini 지수 분석 — 설정에서 켠 경우에만 (기본 꺼짐)
+        _, market_analysis = search_market_news_and_analyze(indices_data, target_date, model=model, settings=settings)
         market_data = {"indices": indices_data, "analysis": market_analysis, "date": trade_date_str}
         gc.collect()
 

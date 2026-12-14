@@ -123,6 +123,16 @@
                         <small class="settings-hint">체크 해제 시 해당 소스 검색 제외 · API 키 미설정 소스는 비활성화됨 · Gemini 검색은 종목마다 Gemini 호출이 1회 추가되어 분석이 느려지고 비용이 늘어남</small>
                     </div>
 
+                    <!-- 글로벌 지수 뉴스 검색 (기본 꺼짐) -->
+                    <div class="settings-row">
+                        <label>글로벌 지수 뉴스 검색</label>
+                        <label style="display:flex;align-items:center;gap:6px;font-weight:normal;cursor:pointer;">
+                            <input type="checkbox" id="marketNewsEnabled" style="width:15px;height:15px;">
+                            지수 관련 뉴스 검색 및 Gemini 지수 분석 실행
+                        </label>
+                        <small class="settings-hint">끄면 지수 등락률만 표시하고 지역별 뉴스 검색과 Gemini 지수 분석은 건너뜀 (기본값: 꺼짐)</small>
+                    </div>
+
                     <!-- Gmail 메모 읽기 -->
                     <div class="settings-row">
                         <label>Gmail 메모 읽기</label>

@@ -334,6 +334,7 @@ document.addEventListener("DOMContentLoaded", () => {
         ["googleCseEnabled", "google_cse_enabled"],
         ["naverEnabled", "naver_enabled"],
         ["geminiSearchEnabled", "gemini_search_enabled"],
+        ["marketNewsEnabled", "market_news_enabled"],
     ].forEach(([id, key]) => {
         const el = document.getElementById(id);
         if (el) {
@@ -375,6 +376,12 @@ document.addEventListener("DOMContentLoaded", () => {
             await loadModelOptions();
             if (modelSelect) {
                 setSelectedModel(data.gemini_model || defaultModel);
+            }
+
+            // 글로벌 지수 뉴스 검색 — 기본 꺼짐 (명시적으로 켠 경우만 체크)
+            const marketNewsCb = document.getElementById("marketNewsEnabled");
+            if (marketNewsCb) {
+                marketNewsCb.checked = data.market_news_enabled === true;
             }
 
             // Update news source checkboxes
