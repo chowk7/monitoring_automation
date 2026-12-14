@@ -54,8 +54,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const tickerListBody = document.getElementById("tickerListBody");
 
     // Custom query elements
-    const customQueryInput = document.getElementById("customQueryInput");
-    const saveCustomQueryBtn = document.getElementById("saveCustomQueryBtn");
+
 
     // Threshold elements
     const thresholdInput = document.getElementById("thresholdInput");
@@ -72,14 +71,61 @@ document.addEventListener("DOMContentLoaded", () => {
     const marketIndicesGrid = document.getElementById("marketIndicesGrid");
     const marketIndicesAnalysis = document.getElementById("marketIndicesAnalysis");
 
+    // Saved-results / date-search elements
+    const saveAsDefaultBtn = document.getElementById("saveAsDefaultBtn");
+    const downloadExcelBtn = document.getElementById("downloadExcelBtn");
+    const resultsDateBadge = document.getElementById("resultsDateBadge");
+    const historicalDateInput = document.getElementById("historicalDateInput");
+    const historicalLoadBtn = document.getElementById("historicalLoadBtn");
+    const historicalDateSelect = document.getElementById("historicalDateSelect");
+    const historicalStatus = document.getElementById("historicalStatus");
+    const backToDefaultBtn = document.getElementById("backToDefaultBtn");
+    const dateSearchSection = document.getElementById("dateSearchSection");
+
+    // 종목별 결과 조회 elements
+    const tickerSearchStartDate = document.getElementById("tickerSearchStartDate");
+    const tickerSearchEndDate = document.getElementById("tickerSearchEndDate");
+    const tickerSearchSelect = document.getElementById("tickerSearchSelect");
+    const tickerSearchBtn = document.getElementById("tickerSearchBtn");
+    const tickerSearchStatus = document.getElementById("tickerSearchStatus");
+    const tickerSearchResultContainer = document.getElementById("tickerSearchResultContainer");
+    const tickerSearchTableBody = document.getElementById("tickerSearchTableBody");
+
+    // Settings panel toggle
+    const openSettingsBtn = document.getElementById("openSettingsBtn");
+    const settingsPanel = document.getElementById("settingsPanel");
+
+    // Email copy / fundamentals table sections
+    const emailCopySection = document.getElementById("emailCopySection");
+    const fundamentalsTableSection = document.getElementById("fundamentalsTableSection");
+    const fundamentalsTableToggle = document.getElementById("fundamentalsTableToggle");
+    const fundamentalsTableBodyWrap = document.getElementById("fundamentalsTableBodyWrap");
+    const fundamentalsTable = document.getElementById("fundamentalsTable");
+    const fundamentalsTableBody = document.getElementById("fundamentalsTableBody");
+    const fundamentalsUploadInput = document.getElementById("fundamentalsUploadInput");
+    const uploadExcelBtn = document.getElementById("uploadExcelBtn");
+    const uploadExcelStatus = document.getElementById("uploadExcelStatus");
+
     // Store analysis results for email sending
     let currentResults = [];
     // Store market indices data for email
     let currentMarketData = null;
+    // Store all-stocks / category-stats / fundamentals for the currently displayed result set
+    let currentAllStocks = {};
+    let currentCategoryStats = {};
+    let currentFundamentals = {};
+    // Date currently displayed in resultsSection (default / manual run / historical browse)
+    let currentDisplayDate = null;
+    // True only for a fresh manual run's results, before they've been saved as default
+    let isLiveManualResult = false;
     // Store default prompts for reset
     let defaultPrompts = { with_articles: "", without_articles: "" };
     // Active EventSource (for stop functionality)
     let currentEventSource = null;
+    let currentTickers = [];
+    let analysisRunId = 0;
+
+    const CLIENT_ANALYSIS_BATCH_SIZE = 25;
 
     // ─── Init ─────────────────────────────────────────────────────────────
 
@@ -93,6 +139,8 @@ document.addEventListener("DOMContentLoaded", () => {
     loadScheduleStatus();
     loadEmailRecipients();
     loadWebhookInfo();
+    loadDefaultResults();
+    loadHistoricalDates();
 
     // ─── Event Listeners ─────────────────────────────────────────────────
 
@@ -106,6 +154,15 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     analyzeBtn.addEventListener("click", runAnalysis);
+
+    // Settings panel toggle (Ticker 등록 / 등록된 Tickers / 분석 설정 / 이메일 수신자 / GCS 동기화)
+    if (openSettingsBtn && settingsPanel) {
+        openSettingsBtn.addEventListener("click", () => {
+            const collapsed = settingsPanel.style.display === "none";
+            settingsPanel.style.display = collapsed ? "block" : "none";
+            openSettingsBtn.textContent = collapsed ? "⚙ 설정 닫기" : "⚙ 설정";
+        });
+    }
 
     // Ticker list toggle
     if (tickerListToggle && tickerListBody) {
@@ -128,6 +185,15 @@ document.addEventListener("DOMContentLoaded", () => {
     if (modelSelect) {
         modelSelect.addEventListener("change", () => {
             toggleCustomModelInput(modelSelect.value === CUSTOM_MODEL_VALUE);
+        });
+    }
+
+    // 종목별 엑셀표 toggle (기본 접힘)
+    if (fundamentalsTableToggle && fundamentalsTableBodyWrap) {
+        fundamentalsTableToggle.addEventListener("click", () => {
+            const collapsed = fundamentalsTableBodyWrap.style.display === "none";
+            fundamentalsTableBodyWrap.style.display = collapsed ? "block" : "none";
+            fundamentalsTableToggle.textContent = collapsed ? "접기 ▲" : "펼치기 ▼";
         });
     }
 
@@ -188,10 +254,54 @@ document.addEventListener("DOMContentLoaded", () => {
         stopBtn.addEventListener("click", stopAnalysis);
     }
 
-    // Save custom query
-    if (saveCustomQueryBtn) {
-        saveCustomQueryBtn.addEventListener("click", saveCustomQuery);
+    // Source query templates toggle
+    const sourceQueryToggle = document.getElementById("sourceQueryToggle");
+    const sourceQueryBody = document.getElementById("sourceQueryBody");
+    if (sourceQueryToggle) {
+        sourceQueryToggle.addEventListener("click", () => {
+            const isOpen = sourceQueryBody.style.display !== "none";
+            sourceQueryBody.style.display = isOpen ? "none" : "block";
+            sourceQueryToggle.textContent = isOpen ? "펼치기 ▼" : "접기 ▲";
+        });
     }
+
+    // Source query save buttons
+    document.querySelectorAll(".btn-save-source-query").forEach(btn => {
+        btn.addEventListener("click", () => {
+            const source = btn.dataset.source;
+            const inputMap = {
+                "yahoo": "queryYahoo",
+                "newsapi": "queryNewsapi",
+                "google": "queryGoogle",
+                "naver": "queryNaver",
+                "market_us": "queryMarketUs",
+                "market_korea": "queryMarketKorea",
+                "market_china": "queryMarketChina",
+                "market_hongkong": "queryMarketHongkong",
+                "market_japan": "queryMarketJapan",
+                "market_europe": "queryMarketEurope",
+            };
+            const keyMap = {
+                "yahoo": "query_yahoo",
+                "newsapi": "query_newsapi",
+                "google": "query_google",
+                "naver": "query_naver",
+                "market_us": "query_market_us",
+                "market_korea": "query_market_korea",
+                "market_china": "query_market_china",
+                "market_hongkong": "query_market_hongkong",
+                "market_japan": "query_market_japan",
+                "market_europe": "query_market_europe",
+            };
+            const inputId = inputMap[source];
+            const key = keyMap[source];
+            const input = document.getElementById(inputId);
+            if (!input || !key) return;
+            
+            const value = input.value.trim();
+            saveSourceQuery(key, value, btn);
+        });
+    });
 
     // Save threshold
     if (saveThresholdBtn) {
@@ -336,10 +446,23 @@ document.addEventListener("DOMContentLoaded", () => {
                 promptWithoutArticles.value = data.prompt_without_articles || data.default_prompt_without_articles || "";
             }
 
-            // Load custom query
-            if (customQueryInput) {
-                customQueryInput.value = data.custom_query || "";
-            }
+            // Load source-specific query templates
+            const queryInputs = {
+                "queryYahoo": data.query_yahoo,
+                "queryNewsapi": data.query_newsapi,
+                "queryGoogle": data.query_google,
+                "queryNaver": data.query_naver,
+                "queryMarketUs": data.query_market_us,
+                "queryMarketKorea": data.query_market_korea,
+                "queryMarketChina": data.query_market_china,
+                "queryMarketHongkong": data.query_market_hongkong,
+                "queryMarketJapan": data.query_market_japan,
+                "queryMarketEurope": data.query_market_europe,
+            };
+            Object.entries(queryInputs).forEach(([id, value]) => {
+                const el = document.getElementById(id);
+                if (el) el.value = value || "";
+            });
 
             // Load change threshold
             if (data.change_threshold !== undefined) {
@@ -477,15 +600,19 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     async function saveCustomQuery() {
-        const query = customQueryInput ? customQueryInput.value.trim() : "";
+        // deprecated - custom query is now per-source
+    }
+
+    async function saveSourceQuery(key, value, btn) {
         try {
             const resp = await fetch("/api/settings", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ custom_query: query }),
+                body: JSON.stringify({ [key]: value }),
             });
             if (resp.ok) {
-                showSuccess(query ? `검색어 템플릿 저장됨: ${query}` : "검색어 기본값으로 초기화됨");
+                const label = key.replace("query_", "").replace("market_", "market ");
+                showSuccess(value ? `${label} 검색어 저장됨` : "기본값으로 초기화됨");
             } else {
                 showError("저장 실패");
             }
@@ -640,6 +767,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     function stopAnalysis() {
+        analysisRunId += 1;
         if (currentEventSource) {
             currentEventSource.close();
             currentEventSource = null;
@@ -799,7 +927,7 @@ document.addEventListener("DOMContentLoaded", () => {
             const resp = await fetch("/api/send-email", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ results: currentResults, market_data: currentMarketData }),
+                body: JSON.stringify({ date: currentDisplayDate }),
             });
             const data = await resp.json();
             if (resp.ok) {
@@ -814,6 +942,312 @@ document.addEventListener("DOMContentLoaded", () => {
             sendEmailBtn.textContent = "✉ 이메일 전송";
         }
     }
+
+    // HTML 이스케이프 (XSS 방지)
+    function escapeHtml(str) {
+        return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    /**
+     * Remove English summary sentences and REFS:[...] tag from Gemini analysis text.
+     * English sentences are identified as lines/segments with only ASCII Latin letters.
+     */
+    function stripEnglishAndRefs(text) {
+        if (!text) return "";
+        // Remove REFS:[...] tag
+        let cleaned = text.replace(/REFS:\[[^\]]*\]/g, "").trim();
+        // Split by newlines, keep only Korean/Chinese/Japanese lines (non-ASCII dominant)
+        const lines = cleaned.split(/\n/);
+        const koreanLines = [];
+        for (const line of lines) {
+            // Skip empty lines
+            if (!line.trim()) continue;
+            // Count ASCII Latin letters
+            const asciiCount = (line.match(/[A-Za-z]/g) || []).length;
+            const totalChars = line.replace(/\s/g, "").length;
+            // If more than 30% ASCII, treat as English and skip
+            if (totalChars > 0 && asciiCount / totalChars > 0.3) continue;
+            koreanLines.push(line);
+        }
+        return koreanLines.join(" ").replace(/\s+/g, " ").trim();
+    }
+
+    // HTML 색상 적용된 이메일본문 생성 (innerHTML용)
+    function buildEmailTextPreviewHTML() {
+        if (currentResults.length === 0) return "";
+
+        const MARKET_INDICES_MAP = {
+            "^DJI":       { name: "Dow",       region: "미국" },
+            "^IXIC":      { name: "Nasdaq",    region: "미국" },
+            "^GSPC":      { name: "S&P 500",   region: "미국" },
+            "^KS11":      { name: "코스피", region: "한국" },
+            "^KQ11":      { name: "코스닥",    region: "한국" },
+            "000001.SS":  { name: "中상해",    region: "중국" },
+            "^HSI":       { name: "홍콩항셍",  region: "홍콩" },
+            "^N225":      { name: "日니케이",   region: "일본" },
+            "^FTSE":      { name: "英FTSE",     region: "영국" },
+            "^FCHI":      { name: "CAC",        region: "프랑스" },
+            "^GDAXI":     { name: "獨DAX",      region: "독일" },
+        };
+        const REGION_GROUPS = [
+            ["미\u00a0\u00a0국", ["미국"]],
+            ["아시아",           ["한국", "중국", "홍콩", "일본"]],
+            ["유\u00a0\u00a0럽", ["영국", "프랑스", "독일"]],
+        ];
+
+        // 현재 화면에 표시 중인 결과의 날짜를 써야 한다 — "분석 실행" 폼의
+        // 날짜 입력칸은 과거 결과를 조회 중일 때도 그대로 남아있어 어긋난다.
+        const dateStr = currentDisplayDate || document.getElementById("analysisDate")?.value || getKstYesterdayString();
+        let dateLabel = dateStr;
+        try {
+            const [y, m, d] = dateStr.split("-");
+            dateLabel = `${m}/${d}`;
+        } catch (e) {}
+
+        // 양수 1.23% (파랑 0,0,255), 음수 △1.23% (빨강 255,0,0)
+        const fmtChgHtml = (v) => {
+            const absVal = Math.abs(v).toFixed(2);
+            const label = v < 0 ? `△${absVal}%` : `${absVal}%`;
+            if (v < 0) {
+                return `<span style="color:rgb(255,0,0)">${escapeHtml(label)}</span>`;
+            } else {
+                return `<span style="color:rgb(0,0,255)">${escapeHtml(label)}</span>`;
+            }
+        };
+
+        const sortedResults = sortResultsForEmail(currentResults);
+
+        const lines = [];
+        lines.push(escapeHtml("안녕하십니까,"));
+        lines.push(escapeHtml(`${dateLabel}일 종가기준 모니터링 업체 현황 송부드립니다.`));
+        lines.push("");
+
+        // 시장 section
+        if (currentMarketData && currentMarketData.indices) {
+            const indexByTicker = {};
+            for (const m of currentMarketData.indices) {
+                if (!m.error) indexByTicker[m.ticker] = m;
+            }
+            const marketParts = [];
+            for (const [regionLabel, regions] of REGION_GROUPS) {
+                const tickers = Object.keys(MARKET_INDICES_MAP).filter(t =>
+                    MARKET_INDICES_MAP[t] && regions.includes(MARKET_INDICES_MAP[t].region)
+                );
+                const items = [];
+                for (const ticker of tickers) {
+                    // market data not received yet - skip (don't show wrong 휴장)
+                    if (!indexByTicker[ticker]) continue;
+                    const m = indexByTicker[ticker];
+                    const display = escapeHtml(MARKET_INDICES_MAP[ticker]?.name || m.name || ticker);
+                    // If is_closed but we have valid change_pct, market was actually trading
+                    const isReallyClosed = m.is_closed && (m.change_pct === 0 || m.change_pct == null);
+                    if (isReallyClosed) {
+                        items.push(`${display} (휴장)`);
+                    } else {
+                        items.push(`${display} (${fmtChgHtml(m.change_pct)})`);
+                    }
+                }
+                if (items.length > 0) {
+                    marketParts.push(`  - ${escapeHtml(regionLabel)} :  ${items.join(", ")}`);
+                }
+            }
+            if (marketParts.length > 0) {
+                lines.push("<b><u>시&nbsp;&nbsp;장</u></b>");
+                lines.push(...marketParts);
+                lines.push("");
+            }
+        }
+
+        // 개별회사 section
+        if (sortedResults.length > 0) {
+            lines.push("<b><u>개별회사</u></b>");
+            const tableRows = [];
+            for (const r of sortedResults) {
+                const analysis = escapeHtml(stripEnglishAndRefs(r.analysis || ""));
+                const chgVal = r.change_pct < 0 ? `△${Math.abs(r.change_pct).toFixed(1)}%` : `${r.change_pct.toFixed(1)}%`;
+                const chgHtml = r.change_pct < 0
+                    ? `<span style="color:rgb(255,0,0)">${chgVal}</span>`
+                    : `<span style="color:rgb(0,0,255)">${chgVal}</span>`;
+                tableRows.push(`<tr><td style="border:none; vertical-align:top; white-space:nowrap; padding:2px 8px 2px 0; color:#333;">- ${escapeHtml(r.name)} (${chgHtml}) :</td><td style="border:none; vertical-align:top; padding:2px 0; color:#333;">${analysis}</td></tr>`);
+            }
+            lines.push('<table style="border-collapse:collapse; border:none; font-family:\'맑은고딕\',Malgun Gothic,Arial,sans-serif; font-size:10.5pt; width:100%;">' + tableRows.join("") + "</table>");
+        }
+
+        return lines.join("<br>");
+    }
+
+    // 클립보드 복사용 plain text (HTML 태그 없음)
+    function buildEmailTextPreviewPlain() {
+        if (currentResults.length === 0) return "";
+
+        const MARKET_INDICES_MAP = {
+            "^DJI":       { name: "Dow",       region: "미국" },
+            "^IXIC":      { name: "Nasdaq",    region: "미국" },
+            "^GSPC":      { name: "S&P 500",   region: "미국" },
+            "^KS11":      { name: "코스피", region: "한국" },
+            "^KQ11":      { name: "코스닥",    region: "한국" },
+            "000001.SS":  { name: "中상해",    region: "중국" },
+            "^HSI":       { name: "홍콩항셍",  region: "홍콩" },
+            "^N225":      { name: "日니케이",   region: "일본" },
+            "^FTSE":      { name: "英FTSE",     region: "영국" },
+            "^FCHI":      { name: "CAC",        region: "프랑스" },
+            "^GDAXI":     { name: "獨DAX",      region: "독일" },
+        };
+        const REGION_GROUPS = [
+            ["미\u00a0\u00a0국", ["미국"]],
+            ["아시아",           ["한국", "중국", "홍콩", "일본"]],
+            ["유\u00a0\u00a0럽", ["영국", "프랑스", "독일"]],
+        ];
+
+        const dateStr = currentDisplayDate || document.getElementById("analysisDate")?.value || getKstYesterdayString();
+        let dateLabel = dateStr;
+        try {
+            const [y, m, d] = dateStr.split("-");
+            dateLabel = `${m}/${d}`;
+        } catch (e) {}
+
+        const fmtChg = (v) => v < 0 ? `△${Math.abs(v).toFixed(2)}%` : `${v.toFixed(2)}%`;
+
+        const sortedResults = sortResultsForEmail(currentResults);
+
+        const lines = [];
+        lines.push("안녕하십니까,");
+        lines.push(`${dateLabel}일 종가기준 모니터링 업체 현황 송부드립니다.`);
+        lines.push("");
+
+        // 시장 section
+        if (currentMarketData && currentMarketData.indices) {
+            const indexByTicker = {};
+            for (const m of currentMarketData.indices) {
+                if (!m.error) indexByTicker[m.ticker] = m;
+            }
+            const marketParts = [];
+            for (const [regionLabel, regions] of REGION_GROUPS) {
+                const tickers = Object.keys(MARKET_INDICES_MAP).filter(t =>
+                    MARKET_INDICES_MAP[t] && regions.includes(MARKET_INDICES_MAP[t].region)
+                );
+                const items = [];
+                for (const ticker of tickers) {
+                    // market data not received yet - skip (don't show wrong 휴장)
+                    if (!indexByTicker[ticker]) continue;
+                    const m = indexByTicker[ticker];
+                    const display = MARKET_INDICES_MAP[ticker]?.name || m.name || ticker;
+                    // If is_closed but we have valid change_pct, market was actually trading
+                    const isReallyClosed = m.is_closed && (m.change_pct === 0 || m.change_pct == null);
+                    if (isReallyClosed) {
+                        items.push(`${display} (휴장)`);
+                    } else {
+                        items.push(`${display} (${fmtChg(m.change_pct)})`);
+                    }
+                }
+                if (items.length > 0) {
+                    marketParts.push(`  - ${regionLabel} :  ${items.join(", ")}`);
+                }
+            }
+            if (marketParts.length > 0) {
+                lines.push("[시  장]");
+                lines.push(...marketParts);
+                lines.push("");
+            }
+        }
+
+        // 개별회사 section
+        if (sortedResults.length > 0) {
+            lines.push("[개별회사]");
+            for (const r of sortedResults) {
+                const analysis = stripEnglishAndRefs(r.analysis || "");
+                // 개별회사 등락률은 소수점 1자리
+                const chg1 = r.change_pct < 0 ? `△${Math.abs(r.change_pct).toFixed(1)}%` : `${r.change_pct.toFixed(1)}%`;
+                lines.push(`- ${r.name} (${chg1}): ${analysis}`);
+            }
+        }
+
+        return lines.join("\n");
+    }
+
+    function updateEmailCopyPreview() {
+        const html = buildEmailTextPreviewHTML();
+        if (!html) return;
+        const section = document.getElementById("emailCopySection");
+        const preview = document.getElementById("emailCopyPreview");
+        if (section && preview) {
+            preview.innerHTML = html;
+            // 클립보드 복사용 plain text 저장
+            preview.dataset.plainText = buildEmailTextPreviewPlain();
+            section.style.display = "block";
+        }
+    }
+
+    function sortResultsForEmail(results) {
+        const categoryOrder = new Map();
+        const tickerOrder = new Map();
+        const tickerCategory = new Map();
+
+        currentTickers.forEach((item, idx) => {
+            const ticker = (item.ticker || "").trim().toUpperCase();
+            const category = (item.category || "").trim() || "기타";
+            if (!ticker) return;
+            tickerOrder.set(ticker, idx);
+            tickerCategory.set(ticker, category);
+            if (!categoryOrder.has(category)) {
+                categoryOrder.set(category, categoryOrder.size);
+            }
+        });
+
+        return [...results].sort((a, b) => {
+            const tickerA = (a.ticker || "").trim().toUpperCase();
+            const tickerB = (b.ticker || "").trim().toUpperCase();
+            const categoryA = (a.category || tickerCategory.get(tickerA) || "").trim() || "기타";
+            const categoryB = (b.category || tickerCategory.get(tickerB) || "").trim() || "기타";
+            const catCmp = (categoryOrder.get(categoryA) ?? 9999) - (categoryOrder.get(categoryB) ?? 9999);
+            if (catCmp !== 0) return catCmp;
+            const tickCmp = (tickerOrder.get(tickerA) ?? 9999) - (tickerOrder.get(tickerB) ?? 9999);
+            if (tickCmp !== 0) return tickCmp;
+            return (a.name || tickerA).localeCompare(b.name || tickerB);
+        });
+    }
+
+    // Copy email text to clipboard (HTML rich text + plain fallback)
+    document.addEventListener("click", async (e) => {
+        if (e.target && e.target.id === "copyEmailBtn") {
+            const preview = document.getElementById("emailCopyPreview");
+            if (!preview) return;
+            const btn = e.target;
+            const originalText = btn.textContent;
+
+            // Build rich HTML clipboard content
+            const innerHtml = preview.innerHTML;
+            const clipboardHtml = `<div style="font-family:'맑은고딕',Malgun Gothic,Arial,sans-serif;font-size:10pt;background:transparent;color:#000000;">${innerHtml}</div>`;
+            const plainText = preview.dataset.plainText || preview.textContent || "";
+
+            try {
+                const item = new ClipboardItem({
+                    "text/html": new Blob([clipboardHtml], { type: "text/html" }),
+                    "text/plain": new Blob([plainText], { type: "text/plain" }),
+                });
+                await navigator.clipboard.write([item]);
+                btn.textContent = "복사 완료!";
+                btn.style.background = "#10b981";
+                setTimeout(() => {
+                    btn.textContent = originalText;
+                    btn.style.background = "";
+                }, 2000);
+            } catch (err) {
+                // Fallback to plain text
+                try {
+                    await navigator.clipboard.writeText(plainText);
+                    btn.textContent = "복사 완료!";
+                    btn.style.background = "#10b981";
+                    setTimeout(() => {
+                        btn.textContent = originalText;
+                        btn.style.background = "";
+                    }, 2000);
+                } catch (fallbackErr) {
+                    showError("복사에 실패했습니다.");
+                }
+            }
+        }
+    });
 
     // ─── Ticker Functions ─────────────────────────────────────────────────
 
@@ -945,6 +1379,8 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     function renderTickers(tickers) {
+        currentTickers = Array.isArray(tickers) ? tickers.slice() : [];
+        populateTickerSearchSelect();
         tickerCount.textContent = tickers.length;
         analyzeBtn.disabled = tickers.length === 0;
 
@@ -1004,7 +1440,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     // ─── Analysis Functions ───────────────────────────────────────────────
 
-    function runAnalysis() {
+    async function runAnalysis() {
         hideError();
         resultsSection.style.display = "none";
         loadingSection.style.display = "block";
@@ -1016,108 +1452,501 @@ document.addEventListener("DOMContentLoaded", () => {
         analysisResults.innerHTML = "";
         currentResults = [];
         currentMarketData = null;
+        currentAllStocks = {};
+        currentCategoryStats = {};
+        currentFundamentals = {};
+        isLiveManualResult = true;
+        if (saveAsDefaultBtn) saveAsDefaultBtn.style.display = "none";
+        if (downloadExcelBtn) downloadExcelBtn.style.display = "none";
+        if (resultsDateBadge) resultsDateBadge.style.display = "none";
         if (categoryStats) { categoryStats.innerHTML = ""; categoryStats.style.display = "none"; }
         if (marketIndicesSection) { marketIndicesSection.style.display = "none"; marketIndicesGrid.innerHTML = ""; marketIndicesAnalysis.style.display = "none"; }
+        if (fundamentalsTableSection) { fundamentalsTableSection.style.display = "none"; if (fundamentalsTableBody) fundamentalsTableBody.innerHTML = ""; }
+        if (emailCopySection) emailCopySection.style.display = "none";
 
         const selectedModel = getSelectedModel() || defaultModel;
         const dateStr = analysisDate ? analysisDate.value : getKstDateString();
-        const customQuery = customQueryInput ? customQueryInput.value.trim() : "";
+        const customQuery = "";
+        currentDisplayDate = dateStr;
+        const runId = ++analysisRunId;
+        const tickers = currentTickers.map(item => item.ticker).filter(Boolean);
+        const tickerBatches = chunkTickers(tickers, CLIENT_ANALYSIS_BATCH_SIZE);
+        const allStocksAggregate = {};
+        let lastDoneMessage = "";
 
-        // Use SSE for streaming
-        let url = `/api/analyze/stream?model=${encodeURIComponent(selectedModel)}&date=${encodeURIComponent(dateStr)}`;
-        if (customQuery) url += `&custom_query=${encodeURIComponent(customQuery)}`;
-        const eventSource = new EventSource(url);
-        currentEventSource = eventSource;
+        try {
+            for (let batchIndex = 0; batchIndex < tickerBatches.length; batchIndex += 1) {
+                if (analysisRunId !== runId) return;
 
-        eventSource.onmessage = function(event) {
-            try {
-                const data = JSON.parse(event.data);
+                const batchTickers = tickerBatches[batchIndex];
+                const skipMarket = batchIndex > 0;
+                const batchDoneMessage = await streamAnalysisBatch({
+                    batchTickers,
+                    batchIndex,
+                    totalBatches: tickerBatches.length,
+                    selectedModel,
+                    dateStr,
+                    customQuery,
+                    skipMarket,
+                    onMessage: (data) => {
+                        if (analysisRunId !== runId) return;
 
-                switch (data.type) {
-                    case "progress":
-                        loadingText.textContent = data.message;
-                        // Update progress bar
-                        if (data.message.includes("글로벌 지수")) {
-                            progressFill.style.width = "10%";
-                        } else if (data.message.includes("주가 수집")) {
-                            progressFill.style.width = "25%";
-                        } else if (data.message.includes("분석 시작")) {
-                            progressFill.style.width = "40%";
-                        } else if (data.message.includes("뉴스 기사 검색")) {
-                            progressFill.style.width = "55%";
-                        } else if (data.message.includes("Gemini 분석")) {
-                            progressFill.style.width = "75%";
-                        } else if (data.message.includes("분석 중")) {
-                            const match = data.message.match(/\((\d+)\/(\d+)\)/);
-                            if (match) {
-                                const current = parseInt(match[1]);
-                                const total = parseInt(match[2]);
-                                const pct = 40 + (current / total) * 55;
-                                progressFill.style.width = pct + "%";
-                            }
+                        switch (data.type) {
+                            case "progress":
+                                loadingText.textContent = data.message;
+                                progressFill.style.width = `${computeOverallProgress(data.message, batchIndex, tickerBatches.length)}%`;
+                                break;
+
+                            case "market_indices":
+                                currentMarketData = { indices: data.indices, analysis: data.analysis, date: data.date };
+                                renderMarketIndices(data);
+                                break;
+
+                            case "stocks":
+                                resultsSection.style.display = "block";
+                                Object.assign(allStocksAggregate, data.all_stocks || {});
+                                currentAllStocks = allStocksAggregate;
+                                currentCategoryStats = computeCategoryStats(allStocksAggregate);
+                                renderCategoryStats(currentCategoryStats);
+                                renderAllStocksOverview(allStocksAggregate);
+                                break;
+
+                            case "fundamentals":
+                                Object.assign(currentFundamentals, data.fundamentals || {});
+                                renderFundamentalsTable(currentFundamentals);
+                                break;
+
+                            case "results":
+                                currentResults = currentResults.concat(data.results || []);
+                                appendAnalysisResults(data.results || []);
+                                break;
+
+                            case "done":
+                                lastDoneMessage = data.message || lastDoneMessage;
+                                break;
                         }
-                        break;
+                    },
+                });
 
-                    case "market_indices":
-                        currentMarketData = { indices: data.indices, analysis: data.analysis, date: data.date };
-                        resultsSection.style.display = "block";
-                        renderMarketIndices(data);
-                        break;
-
-                    case "stocks":
-                        resultsSection.style.display = "block";
-                        if (data.category_stats) renderCategoryStats(data.category_stats);
-                        renderAllStocksOverview(data.all_stocks);
-                        break;
-
-                    case "results":
-                        currentResults = currentResults.concat(data.results);
-                        appendAnalysisResults(data.results);
-                        break;
-
-                    case "done":
-                        eventSource.close();
-                        currentEventSource = null;
-                        progressFill.style.width = "100%";
-                        loadingText.textContent = "완료!";
-
-                        setTimeout(() => {
-                            loadingSection.style.display = "none";
-                            progressFill.style.width = "0%";
-                            analyzeBtn.disabled = false;
-                            if (stopBtn) stopBtn.style.display = "none";
-
-                            // Auto-send email and show button if results exist
-                            if (sendEmailBtn && currentResults.length > 0) {
-                                sendEmailBtn.style.display = "inline-flex";
-                                sendEmailReport();
-                            }
-
-                            if (currentResults.length === 0 && data.message) {
-                                analysisResults.innerHTML = `
-                                    <div class="no-filter-message">
-                                        <p>${escapeHtml(data.message)}</p>
-                                        <p style="margin-top:8px"><strong>Tip:</strong> 변동성이 큰 종목을 추가하거나 날짜를 변경해보세요.</p>
-                                    </div>
-                                `;
-                            }
-                        }, 500);
-                        break;
+                if (batchDoneMessage) {
+                    lastDoneMessage = batchDoneMessage;
                 }
-            } catch (err) {
-                console.error("Error parsing SSE data:", err);
             }
-        };
 
-        eventSource.onerror = function(err) {
+            if (analysisRunId !== runId) return;
+
+            progressFill.style.width = "100%";
+            loadingText.textContent = "완료!";
+
+            setTimeout(() => {
+                if (analysisRunId !== runId) return;
+
+                loadingSection.style.display = "none";
+                progressFill.style.width = "0%";
+                analyzeBtn.disabled = false;
+                if (stopBtn) stopBtn.style.display = "none";
+
+                if (sendEmailBtn && currentResults.length > 0) {
+                    sendEmailBtn.style.display = "inline-flex";
+                }
+
+                // A fresh manual run — offer to save it as the new default, and
+                // allow excel download of its fundamentals data.
+                if (Object.keys(currentAllStocks).length > 0) {
+                    if (saveAsDefaultBtn) saveAsDefaultBtn.style.display = "inline-flex";
+                    if (downloadExcelBtn) downloadExcelBtn.style.display = "inline-flex";
+                    if (resultsDateBadge) {
+                        resultsDateBadge.textContent = `${currentDisplayDate} (미저장)`;
+                        resultsDateBadge.style.display = "inline-flex";
+                    }
+                }
+
+                updateEmailCopyPreview();
+
+                if (currentResults.length === 0 && lastDoneMessage) {
+                    analysisResults.innerHTML = `
+                        <div class="no-filter-message">
+                            <p>${escapeHtml(lastDoneMessage)}</p>
+                            <p style="margin-top:8px"><strong>Tip:</strong> 변동성이 큰 종목을 추가하거나 날짜를 변경해보세요.</p>
+                        </div>
+                    `;
+                }
+            }, 500);
+        } catch (err) {
+            if (analysisRunId !== runId) return;
+
             console.error("SSE error:", err);
-            eventSource.close();
-            currentEventSource = null;
+            if (currentEventSource) {
+                currentEventSource.close();
+                currentEventSource = null;
+            }
             loadingSection.style.display = "none";
             analyzeBtn.disabled = false;
             if (stopBtn) stopBtn.style.display = "none";
             showError("분석 중 오류가 발생했습니다. 다시 시도해주세요.");
+        }
+    }
+
+    function chunkTickers(tickers, batchSize) {
+        const chunks = [];
+        for (let i = 0; i < tickers.length; i += batchSize) {
+            chunks.push(tickers.slice(i, i + batchSize));
+        }
+        return chunks;
+    }
+
+    function streamAnalysisBatch({ batchTickers, batchIndex, totalBatches, selectedModel, dateStr, customQuery, skipMarket, onMessage }) {
+        return new Promise((resolve, reject) => {
+            const params = new URLSearchParams({
+                model: selectedModel,
+                date: dateStr,
+                tickers: batchTickers.join(","),
+            });
+            if (customQuery) params.set("custom_query", customQuery);
+            if (skipMarket) params.set("skip_market", "1");
+
+            const eventSource = new EventSource(`/api/analyze/stream?${params.toString()}`);
+            currentEventSource = eventSource;
+            let resolved = false;
+
+            eventSource.onmessage = function(event) {
+                try {
+                    const data = JSON.parse(event.data);
+                    onMessage(data);
+
+                    if (data.type === "done") {
+                        resolved = true;
+                        eventSource.close();
+                        if (currentEventSource === eventSource) {
+                            currentEventSource = null;
+                        }
+                        progressFill.style.width = `${((batchIndex + 1) / totalBatches) * 100}%`;
+                        resolve(data.message || "");
+                    }
+                } catch (err) {
+                    console.error("Error parsing SSE data:", err);
+                }
+            };
+
+            eventSource.onerror = function(err) {
+                eventSource.close();
+                if (currentEventSource === eventSource) {
+                    currentEventSource = null;
+                }
+                if (!resolved) {
+                    reject(err);
+                }
+            };
+        });
+    }
+
+    function computeOverallProgress(message, batchIndex, totalBatches) {
+        let batchProgress = 0.1;
+
+        if (message.includes("글로벌 지수 수집")) {
+            batchProgress = 0.08;
+        } else if (message.includes("글로벌 지수 뉴스 검색")) {
+            batchProgress = 0.12;
+        } else if (message.includes("글로벌 지수 Gemini 분석")) {
+            batchProgress = 0.18;
+        } else if (message.includes("주가 수집")) {
+            const match = message.match(/\((\d+)\/(\d+)\)/);
+            if (match) {
+                batchProgress = 0.2 + (parseInt(match[1], 10) / parseInt(match[2], 10)) * 0.2;
+            } else {
+                batchProgress = 0.3;
+            }
+        } else if (message.includes("분석 시작")) {
+            batchProgress = 0.45;
+        } else if (message.includes("뉴스 기사 검색")) {
+            batchProgress = 0.65;
+        } else if (message.includes("Gemini 분석")) {
+            batchProgress = 0.8;
+        } else if (message.includes("분석 중")) {
+            const match = message.match(/\((\d+)\/(\d+)\)/);
+            if (match) {
+                batchProgress = 0.45 + (parseInt(match[1], 10) / parseInt(match[2], 10)) * 0.5;
+            } else {
+                batchProgress = 0.7;
+            }
+        }
+
+        return Math.min(99, ((batchIndex + batchProgress) / totalBatches) * 100);
+    }
+
+    function computeCategoryStats(allStocks) {
+        const stats = {};
+
+        Object.values(allStocks || {}).forEach((info) => {
+            const category = info.category || "기타";
+            if (!stats[category]) {
+                stats[category] = { total: 0, count: 0 };
+            }
+            if (!info.error) {
+                stats[category].total += info.change_pct || 0;
+                stats[category].count += 1;
+            }
+        });
+
+        Object.keys(stats).forEach((category) => {
+            const entry = stats[category];
+            entry.avg = entry.count ? entry.total / entry.count : 0;
+            delete entry.total;
+        });
+
+        return stats;
+    }
+
+    // ─── 종목별 엑셀표 (on-page fundamentals table) ───────────────────────
+    // Mirrors fundamentals.py's EXCEL_COLUMNS order/keys exactly.
+    const FUNDAMENTALS_COLUMNS = [
+        { key: "ticker", label: "Ticker", fmt: "text" },
+        { key: "name", label: "회사명", fmt: "text" },
+        { key: "market_cap_usd", label: "시총", fmt: "usd" },
+        { key: "net_debt_usd", label: "순차입", fmt: "usd" },
+        { key: "change_pct_1d", label: "전일비 등락율", fmt: "pct" },
+        { key: "change_pct_2d", label: "2일전등락율", fmt: "pct" },
+        { key: "change_pct_3d", label: "3일전등락율", fmt: "pct" },
+        { key: "mktcap_52w_low_usd", label: "52주최저 시총", fmt: "usd" },
+        { key: "mktcap_52w_high_usd", label: "52주 최고시총", fmt: "usd" },
+        { key: "mktcap_52w_trend", label: "52주 시총추이", fmt: "text" },
+        { key: "pct_of_52w_high", label: "52주 최고시총비현재가", fmt: "pct" },
+        { key: "ev_ebitda_fy25", label: "EV/EBITDA(현재EV/25년말 EBITDA)", fmt: "ratio" },
+        { key: "ev_ebitda_fy26", label: "EV/EBITDA(현재/26년말 EBITDA)", fmt: "ratio" },
+        { key: "price_local", label: "주가(현지통화)", fmt: "num" },
+        { key: "revenue_fy25_usd", label: "매출(FY25)", fmt: "usd" },
+        { key: "revenue_fy26_usd", label: "매출(FY26)", fmt: "usd" },
+        { key: "operating_margin_fy25", label: "영업이익율(FY25)", fmt: "pct" },
+        { key: "operating_margin_fy26", label: "영업이익율(FY26)", fmt: "pct" },
+        { key: "ebitda_fy25_usd", label: "EBITDA(FY25)", fmt: "usd" },
+        { key: "ebitda_fy26_usd", label: "EBITDA(FY26)", fmt: "usd" },
+        { key: "ev_usd", label: "EV", fmt: "usd" },
+    ];
+
+    function formatFundamentalCell(value, fmt) {
+        if (value === null || value === undefined || value === "") return "-";
+        if (fmt === "usd" || fmt === "num") {
+            const num = Number(value);
+            if (Number.isNaN(num)) return "-";
+            return num.toLocaleString(undefined, { maximumFractionDigits: fmt === "usd" ? 0 : 2 });
+        }
+        if (fmt === "pct") {
+            const num = Number(value);
+            if (Number.isNaN(num)) return "-";
+            return `${num.toFixed(2)}%`;
+        }
+        if (fmt === "ratio") {
+            const num = Number(value);
+            if (Number.isNaN(num)) return "-";
+            return num.toFixed(2);
+        }
+        return String(value);
+    }
+
+    function renderFundamentalsTable(fundamentals) {
+        if (!fundamentalsTableSection || !fundamentalsTable || !fundamentalsTableBody) return;
+        const tickers = Object.keys(fundamentals || {});
+        if (tickers.length === 0) {
+            fundamentalsTableSection.style.display = "none";
+            return;
+        }
+
+        const order = new Map(currentTickers.map((t, i) => [t.ticker, i]));
+        tickers.sort((a, b) => (order.get(a) ?? 9999) - (order.get(b) ?? 9999));
+
+        const thead = fundamentalsTable.querySelector("thead");
+        if (thead) {
+            thead.innerHTML = `<tr>${FUNDAMENTALS_COLUMNS.map(col => `<th>${escapeHtml(col.label)}</th>`).join("")}</tr>`;
+        }
+
+        fundamentalsTableBody.innerHTML = tickers.map(ticker => {
+            const rec = fundamentals[ticker] || {};
+            const cells = FUNDAMENTALS_COLUMNS.map(col => {
+                const value = col.key === "ticker" ? ticker : rec[col.key];
+                return `<td>${escapeHtml(formatFundamentalCell(value, col.fmt))}</td>`;
+            }).join("");
+            return `<tr>${cells}</tr>`;
+        }).join("");
+
+        fundamentalsTableSection.style.display = "block";
+    }
+
+    // ─── 엑셀/CSV 업로드로 종목별 값 보정 ──────────────────────────────────
+    // 파일은 브라우저에서만 파싱하고, 실제 네트워크로는 작은 JSON 청크만
+    // 보낸다 (파일 바이너리를 그대로 POST하면 사내 네트워크의 큰 요청 차단에
+    // 걸릴 수 있어 이 구조를 택했다).
+
+    const FUNDAMENTALS_UPLOAD_CHUNK_SIZE = 20;
+
+    function parseFundamentalValue(raw, fmt) {
+        if (raw === null || raw === undefined) return undefined;
+        const str = String(raw).trim();
+        if (str === "" || str === "-") return undefined;
+        if (fmt === "text") return str;
+        const cleaned = str.replace(/,/g, "").replace(/%/g, "").trim();
+        const num = Number(cleaned);
+        if (Number.isNaN(num)) return undefined;
+        return num;
+    }
+
+    function rowsToFundamentalsOverrides(rows) {
+        const overrides = {};
+        for (const row of rows) {
+            const tickerRaw = row["Ticker"] ?? row["ticker"] ?? row["TICKER"] ?? "";
+            const ticker = String(tickerRaw).trim();
+            if (!ticker) continue;
+            const fields = {};
+            for (const col of FUNDAMENTALS_COLUMNS) {
+                if (col.key === "ticker") continue;
+                const value = parseFundamentalValue(row[col.label], col.fmt);
+                if (value !== undefined) fields[col.key] = value;
+            }
+            if (Object.keys(fields).length > 0) {
+                overrides[ticker] = fields;
+            }
+        }
+        return overrides;
+    }
+
+    // 가벼운 CSV 파서 (따옴표로 감싼 콤마/따옴표만 지원 — 라이브러리 없이 폴백 경로용)
+    function parseCsvText(text) {
+        const lines = text.split(/\r\n|\n|\r/).filter(l => l.length > 0);
+        if (lines.length === 0) return [];
+        const parseLine = (line) => {
+            const fields = [];
+            let cur = "";
+            let inQuotes = false;
+            for (let i = 0; i < line.length; i++) {
+                const ch = line[i];
+                if (inQuotes) {
+                    if (ch === '"') {
+                        if (line[i + 1] === '"') { cur += '"'; i++; }
+                        else inQuotes = false;
+                    } else {
+                        cur += ch;
+                    }
+                } else if (ch === '"') {
+                    inQuotes = true;
+                } else if (ch === ",") {
+                    fields.push(cur);
+                    cur = "";
+                } else {
+                    cur += ch;
+                }
+            }
+            fields.push(cur);
+            return fields;
         };
+        const headers = parseLine(lines[0]).map(h => h.trim());
+        const rows = [];
+        for (let i = 1; i < lines.length; i++) {
+            const fields = parseLine(lines[i]);
+            const row = {};
+            headers.forEach((h, idx) => { row[h] = fields[idx] !== undefined ? fields[idx] : ""; });
+            rows.push(row);
+        }
+        return rows;
+    }
+
+    function handleFundamentalsFileSelected(file) {
+        if (!file) return;
+        const name = file.name.toLowerCase();
+        const reader = new FileReader();
+        reader.onerror = () => {
+            if (uploadExcelStatus) uploadExcelStatus.textContent = "파일을 읽는 중 오류가 발생했습니다.";
+        };
+
+        if (name.endsWith(".csv")) {
+            reader.onload = (e) => {
+                try {
+                    const rows = parseCsvText(e.target.result);
+                    uploadFundamentalsOverrides(rowsToFundamentalsOverrides(rows));
+                } catch (err) {
+                    if (uploadExcelStatus) uploadExcelStatus.textContent = "CSV 파싱 중 오류가 발생했습니다.";
+                }
+            };
+            reader.readAsText(file, "utf-8");
+        } else {
+            if (typeof XLSX === "undefined") {
+                if (uploadExcelStatus) uploadExcelStatus.textContent = "엑셀 파싱 라이브러리를 불러오지 못했습니다. CSV로 저장 후 다시 시도해주세요.";
+                return;
+            }
+            reader.onload = (e) => {
+                try {
+                    const data = new Uint8Array(e.target.result);
+                    const wb = XLSX.read(data, { type: "array" });
+                    const sheet = wb.Sheets[wb.SheetNames[0]];
+                    const rows = XLSX.utils.sheet_to_json(sheet, { defval: "" });
+                    uploadFundamentalsOverrides(rowsToFundamentalsOverrides(rows));
+                } catch (err) {
+                    if (uploadExcelStatus) uploadExcelStatus.textContent = "엑셀 파싱 중 오류가 발생했습니다.";
+                }
+            };
+            reader.readAsArrayBuffer(file);
+        }
+    }
+
+    async function uploadFundamentalsOverrides(overrides) {
+        const tickers = Object.keys(overrides);
+        if (tickers.length === 0) {
+            if (uploadExcelStatus) uploadExcelStatus.textContent = "인식할 수 있는 값이 없습니다 (Ticker 열을 확인해주세요).";
+            return;
+        }
+        if (!currentDisplayDate) {
+            if (uploadExcelStatus) uploadExcelStatus.textContent = "먼저 결과를 불러오거나 분석을 실행해주세요.";
+            return;
+        }
+
+        const chunks = [];
+        for (let i = 0; i < tickers.length; i += FUNDAMENTALS_UPLOAD_CHUNK_SIZE) {
+            chunks.push(tickers.slice(i, i + FUNDAMENTALS_UPLOAD_CHUNK_SIZE));
+        }
+
+        if (uploadExcelBtn) uploadExcelBtn.disabled = true;
+        let successCount = 0;
+        let failCount = 0;
+
+        for (let i = 0; i < chunks.length; i++) {
+            if (uploadExcelStatus) uploadExcelStatus.textContent = `업로드 중... (${i + 1}/${chunks.length})`;
+            const chunkOverrides = {};
+            for (const t of chunks[i]) chunkOverrides[t] = overrides[t];
+            try {
+                const resp = await fetch("/api/results/fundamentals-override", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ date: currentDisplayDate, overrides: chunkOverrides }),
+                });
+                const data = await resp.json();
+                if (resp.ok && data.success) {
+                    for (const t of chunks[i]) {
+                        currentFundamentals[t] = Object.assign({}, currentFundamentals[t] || {}, chunkOverrides[t]);
+                    }
+                    successCount += chunks[i].length;
+                } else {
+                    failCount += chunks[i].length;
+                }
+            } catch (e) {
+                failCount += chunks[i].length;
+            }
+        }
+
+        renderFundamentalsTable(currentFundamentals);
+        if (uploadExcelBtn) uploadExcelBtn.disabled = false;
+        if (uploadExcelStatus) {
+            uploadExcelStatus.textContent = failCount > 0
+                ? `완료: ${successCount}개 반영, ${failCount}개 실패`
+                : `✓ ${successCount}개 종목 반영 완료`;
+            setTimeout(() => { uploadExcelStatus.textContent = ""; }, 6000);
+        }
+    }
+
+    if (uploadExcelBtn && fundamentalsUploadInput) {
+        uploadExcelBtn.addEventListener("click", () => fundamentalsUploadInput.click());
+        fundamentalsUploadInput.addEventListener("change", () => {
+            const file = fundamentalsUploadInput.files && fundamentalsUploadInput.files[0];
+            handleFundamentalsFileSelected(file);
+            fundamentalsUploadInput.value = "";
+        });
     }
 
     function renderMarketIndices(data) {
@@ -1127,9 +1956,16 @@ document.addEventListener("DOMContentLoaded", () => {
         const indices = data.indices || [];
         marketIndicesGrid.innerHTML = indices.map(idx => {
             const chg = idx.change_pct || 0;
-            const cls = idx.error ? "error" : chg > 0 ? "positive" : chg < 0 ? "negative" : "neutral";
+            const cls = idx.error ? "error" : idx.is_closed ? "neutral" : chg > 0 ? "positive" : chg < 0 ? "negative" : "neutral";
             const sign = chg > 0 ? "+" : "";
-            const changeText = idx.error ? "오류" : `${sign}${chg.toFixed(2)}%`;
+            let changeText;
+            if (idx.error) {
+                changeText = "오류";
+            } else if (idx.is_closed) {
+                changeText = "휴장";
+            } else {
+                changeText = `${sign}${chg.toFixed(2)}%`;
+            }
             return `<div class="market-index-item ${cls}">
                 <span class="idx-region">${escapeHtml(idx.region)}</span>
                 <span class="idx-name">${escapeHtml(idx.name)}</span>
@@ -1274,13 +2110,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 </div>
             `;
         }
-        analysisResults.innerHTML += html;
-
-        // Scroll to show new results
-        const lastCard = analysisResults.querySelector(".result-card:last-child");
-        if (lastCard) {
-            lastCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        }
+        analysisResults.insertAdjacentHTML("beforeend", html);
     }
 
     function formatAnalysis(text) {
@@ -1367,4 +2197,238 @@ document.addEventListener("DOMContentLoaded", () => {
     if (gcsSaveBtn) gcsSaveBtn.addEventListener("click", saveToGcs);
 
     loadGcsStatus();
+
+    // ─── 저장된 결과 (홈페이지 기본값 / 날짜별 조회) ──────────────────────
+
+    function renderFullResults(data) {
+        resultsSection.style.display = "block";
+        allStocksOverview.innerHTML = "";
+        analysisResults.innerHTML = "";
+        if (categoryStats) { categoryStats.innerHTML = ""; categoryStats.style.display = "none"; }
+        if (marketIndicesSection) { marketIndicesSection.style.display = "none"; marketIndicesGrid.innerHTML = ""; marketIndicesAnalysis.style.display = "none"; }
+        if (fundamentalsTableSection) fundamentalsTableSection.style.display = "none";
+        if (emailCopySection) emailCopySection.style.display = "none";
+
+        currentMarketData = data.market_data || null;
+        currentAllStocks = data.all_stocks || {};
+        currentCategoryStats = data.category_stats || {};
+        currentResults = data.results || [];
+        currentFundamentals = data.fundamentals || {};
+        currentDisplayDate = data.date;
+
+        if (data.market_data) renderMarketIndices(data.market_data);
+        if (data.category_stats) renderCategoryStats(data.category_stats);
+        renderAllStocksOverview(currentAllStocks);
+        appendAnalysisResults(currentResults);
+        renderFundamentalsTable(currentFundamentals);
+        updateEmailCopyPreview();
+    }
+
+    async function loadDefaultResults() {
+        try {
+            const resp = await fetch("/api/results/latest");
+            const data = await resp.json();
+            if (!data.available) return;
+            isLiveManualResult = false;
+            renderFullResults(data);
+            if (resultsDateBadge) {
+                const sourceLabel = data.source === "scheduled" ? "자동" : "수동";
+                resultsDateBadge.textContent = `${data.date} (기본값 · ${sourceLabel} 저장)`;
+                resultsDateBadge.style.display = "inline-flex";
+            }
+            if (saveAsDefaultBtn) saveAsDefaultBtn.style.display = "none";
+            if (downloadExcelBtn) downloadExcelBtn.style.display = "inline-flex";
+        } catch (e) {
+            // 아직 저장된 기본값이 없거나 GCS 미설정 — 빈 화면 유지
+        }
+    }
+
+    async function saveCurrentAsDefault() {
+        if (!saveAsDefaultBtn) return;
+        saveAsDefaultBtn.disabled = true;
+        try {
+            const resp = await fetch("/api/results/save", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ date: currentDisplayDate }),
+            });
+            const data = await resp.json();
+            if (data.success) {
+                isLiveManualResult = false;
+                saveAsDefaultBtn.style.display = "none";
+                if (resultsDateBadge) resultsDateBadge.textContent = `${data.date} (기본값 · 수동 저장)`;
+                showSuccess("이 결과가 홈페이지 기본값으로 저장되었습니다.");
+                loadHistoricalDates();
+            } else {
+                showError(data.error || "저장에 실패했습니다.");
+            }
+        } catch (e) {
+            showError("저장 중 오류가 발생했습니다.");
+        } finally {
+            saveAsDefaultBtn.disabled = false;
+        }
+    }
+
+    async function loadHistoricalDates() {
+        if (!historicalDateSelect) return;
+        try {
+            const resp = await fetch("/api/results/dates");
+            const data = await resp.json();
+            const options = (data.dates || []).map(d => `<option value="${d}">${d}</option>`).join("");
+            historicalDateSelect.innerHTML = '<option value="">저장된 날짜 목록...</option>' + options;
+        } catch (e) {
+            // GCS 미설정 등 — 드롭다운은 빈 상태로 유지
+        }
+    }
+
+    async function loadHistoricalResult(dateStr) {
+        if (!dateStr) return;
+        if (historicalStatus) historicalStatus.textContent = "불러오는 중...";
+        try {
+            const resp = await fetch(`/api/results/${encodeURIComponent(dateStr)}`);
+            const data = await resp.json();
+            if (!resp.ok) {
+                if (historicalStatus) historicalStatus.textContent = data.error || "조회 실패";
+                return;
+            }
+            isLiveManualResult = false;
+            renderFullResults(data);
+            if (resultsDateBadge) {
+                resultsDateBadge.textContent = `${data.date} (조회 중 · 기본값 아님)`;
+                resultsDateBadge.style.display = "inline-flex";
+            }
+            if (saveAsDefaultBtn) saveAsDefaultBtn.style.display = "none";
+            if (downloadExcelBtn) downloadExcelBtn.style.display = "inline-flex";
+            if (backToDefaultBtn) backToDefaultBtn.style.display = "inline-flex";
+            if (historicalStatus) historicalStatus.textContent = "";
+            if (dateSearchSection) dateSearchSection.scrollIntoView({ behavior: "smooth", block: "start" });
+        } catch (e) {
+            if (historicalStatus) historicalStatus.textContent = "조회 중 오류가 발생했습니다.";
+        }
+    }
+
+    function downloadExcel() {
+        const d = currentDisplayDate || "";
+        window.location.href = `/api/export/excel?date=${encodeURIComponent(d)}`;
+    }
+
+    if (saveAsDefaultBtn) saveAsDefaultBtn.addEventListener("click", saveCurrentAsDefault);
+    if (downloadExcelBtn) downloadExcelBtn.addEventListener("click", downloadExcel);
+    if (historicalLoadBtn) {
+        historicalLoadBtn.addEventListener("click", () => {
+            loadHistoricalResult(historicalDateInput ? historicalDateInput.value : "");
+        });
+    }
+    if (historicalDateSelect) {
+        historicalDateSelect.addEventListener("change", () => {
+            if (historicalDateSelect.value) loadHistoricalResult(historicalDateSelect.value);
+        });
+    }
+    if (backToDefaultBtn) {
+        backToDefaultBtn.addEventListener("click", () => {
+            backToDefaultBtn.style.display = "none";
+            loadDefaultResults();
+        });
+    }
+
+    // ─── 종목별 결과 조회 ────────────────────────────────────────────────
+
+    function populateTickerSearchSelect() {
+        if (!tickerSearchSelect) return;
+        const prevValue = tickerSearchSelect.value;
+        const options = currentTickers.map(t =>
+            `<option value="${escapeHtml(t.ticker)}">${escapeHtml(t.ticker)}${t.name ? ` · ${escapeHtml(t.name)}` : ""}</option>`
+        ).join("");
+        tickerSearchSelect.innerHTML = '<option value="">종목 선택...</option>' + options;
+        if (prevValue && currentTickers.some(t => t.ticker === prevValue)) {
+            tickerSearchSelect.value = prevValue;
+        }
+    }
+
+    // 기간 기본값: 최근 30일 (제한은 없음 — 사용자가 자유롭게 변경 가능)
+    if (tickerSearchEndDate && !tickerSearchEndDate.value) {
+        tickerSearchEndDate.value = getKstDateString();
+    }
+    if (tickerSearchStartDate && !tickerSearchStartDate.value) {
+        const now = new Date();
+        const kst = new Date(now.getTime() + 9 * 60 * 60 * 1000);
+        kst.setUTCDate(kst.getUTCDate() - 30);
+        tickerSearchStartDate.value = kst.toISOString().slice(0, 10);
+    }
+
+    async function runTickerSearch() {
+        const ticker = tickerSearchSelect ? tickerSearchSelect.value : "";
+        const start = tickerSearchStartDate ? tickerSearchStartDate.value : "";
+        const end = tickerSearchEndDate ? tickerSearchEndDate.value : "";
+
+        if (!ticker) {
+            if (tickerSearchStatus) tickerSearchStatus.textContent = "종목을 선택해주세요.";
+            return;
+        }
+        if (!start || !end) {
+            if (tickerSearchStatus) tickerSearchStatus.textContent = "기간을 선택해주세요.";
+            return;
+        }
+
+        if (tickerSearchStatus) tickerSearchStatus.textContent = "조회 중...";
+        if (tickerSearchBtn) tickerSearchBtn.disabled = true;
+
+        try {
+            const params = new URLSearchParams({ ticker, start, end });
+            const resp = await fetch(`/api/results/ticker-history?${params.toString()}`);
+            const data = await resp.json();
+            if (!resp.ok) {
+                if (tickerSearchStatus) tickerSearchStatus.textContent = data.error || "조회 실패";
+                if (tickerSearchResultContainer) tickerSearchResultContainer.style.display = "none";
+                return;
+            }
+            renderTickerSearchResults(data.rows || []);
+            if (tickerSearchStatus) {
+                tickerSearchStatus.textContent = data.rows && data.rows.length > 0
+                    ? ""
+                    : "해당 기간에 저장된 결과가 없습니다.";
+            }
+        } catch (e) {
+            if (tickerSearchStatus) tickerSearchStatus.textContent = "조회 중 오류가 발생했습니다.";
+        } finally {
+            if (tickerSearchBtn) tickerSearchBtn.disabled = false;
+        }
+    }
+
+    function renderTickerSearchResults(rows) {
+        if (!tickerSearchTableBody || !tickerSearchResultContainer) return;
+        if (rows.length === 0) {
+            tickerSearchResultContainer.style.display = "none";
+            tickerSearchTableBody.innerHTML = "";
+            return;
+        }
+
+        tickerSearchTableBody.innerHTML = rows.map(row => {
+            let changeHtml = "-";
+            if (typeof row.change_pct === "number") {
+                const cls = row.change_pct > 0 ? "positive" : row.change_pct < 0 ? "negative" : "neutral";
+                const sign = row.change_pct > 0 ? "+" : "";
+                changeHtml = `<span class="result-change ${cls}">${sign}${row.change_pct.toFixed(1)}%</span>`;
+            }
+
+            let reasonText;
+            if (row.error) {
+                reasonText = "데이터 오류";
+            } else if (row.analyzed) {
+                reasonText = row.analysis || "-";
+            } else {
+                reasonText = "임계값 미만 (분석 안함)";
+            }
+
+            return `<tr>
+                <td>${escapeHtml(row.date)}</td>
+                <td>${changeHtml}</td>
+                <td style="white-space:pre-wrap;text-align:left;">${escapeHtml(reasonText)}</td>
+            </tr>`;
+        }).join("");
+
+        tickerSearchResultContainer.style.display = "block";
+    }
+
+    if (tickerSearchBtn) tickerSearchBtn.addEventListener("click", runTickerSearch);
 });
