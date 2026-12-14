@@ -17,6 +17,9 @@ document.addEventListener("DOMContentLoaded", () => {
     // Settings elements
     const modelSelect = document.getElementById("modelSelect");
     const saveModelBtn = document.getElementById("saveModelBtn");
+    const modelCustomInput = document.getElementById("modelCustomInput");
+    const CUSTOM_MODEL_VALUE = "__custom__";
+    let defaultModel = "gemini-3.8-flash";
     const settingsToggle = document.getElementById("settingsToggle");
     const settingsBody = document.getElementById("settingsBody");
 
@@ -122,6 +125,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
     // Save model
     saveModelBtn.addEventListener("click", saveModel);
+    if (modelSelect) {
+        modelSelect.addEventListener("change", () => {
+            toggleCustomModelInput(modelSelect.value === CUSTOM_MODEL_VALUE);
+        });
+    }
 
     // Prompt toggle
     if (promptToggle) {
@@ -250,8 +258,9 @@ document.addEventListener("DOMContentLoaded", () => {
             const data = await resp.json();
 
             // Set selected model
-            if (data.gemini_model && modelSelect) {
-                modelSelect.value = data.gemini_model;
+            await loadModelOptions();
+            if (modelSelect) {
+                setSelectedModel(data.gemini_model || defaultModel);
             }
 
             // Update news source checkboxes
@@ -350,8 +359,64 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     }
 
+    // ─── Model dropdown (select from list or type a model ID) ────────────
+
+    async function loadModelOptions() {
+        if (!modelSelect) return;
+        try {
+            const resp = await fetch("/api/models");
+            if (!resp.ok) return;
+            const data = await resp.json();
+            if (data.default) defaultModel = data.default;
+            const models = Array.isArray(data.models) ? data.models : [];
+            if (!models.length) return;
+            modelSelect.innerHTML = "";
+            for (const m of models) {
+                const opt = document.createElement("option");
+                opt.value = m.id;
+                opt.textContent = m.label || m.id;
+                modelSelect.appendChild(opt);
+            }
+            const custom = document.createElement("option");
+            custom.value = CUSTOM_MODEL_VALUE;
+            custom.textContent = "✏ 직접 입력…";
+            modelSelect.appendChild(custom);
+        } catch (err) {
+            console.warn("모델 목록 조회 실패", err);
+        }
+    }
+
+    function toggleCustomModelInput(show) {
+        if (!modelCustomInput) return;
+        modelCustomInput.style.display = show ? "" : "none";
+        if (show) modelCustomInput.focus();
+    }
+
+    function setSelectedModel(model) {
+        const exists = Array.from(modelSelect.options).some(o => o.value === model);
+        if (exists && model !== CUSTOM_MODEL_VALUE) {
+            modelSelect.value = model;
+            toggleCustomModelInput(false);
+        } else {
+            // Saved model is not in the list: show it in the custom input
+            modelSelect.value = CUSTOM_MODEL_VALUE;
+            if (modelCustomInput) {
+                modelCustomInput.value = model;
+                modelCustomInput.style.display = "";
+            }
+        }
+    }
+
+    function getSelectedModel() {
+        if (!modelSelect) return "";
+        if (modelSelect.value === CUSTOM_MODEL_VALUE) {
+            return modelCustomInput ? modelCustomInput.value.trim() : "";
+        }
+        return (modelSelect.value || "").trim();
+    }
+
     async function saveModel() {
-        const model = (modelSelect.value || "").trim();
+        const model = getSelectedModel();
         if (!model) { showError("모델명을 입력해주세요."); return; }
         try {
             const resp = await fetch("/api/settings", {
@@ -954,7 +1019,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (categoryStats) { categoryStats.innerHTML = ""; categoryStats.style.display = "none"; }
         if (marketIndicesSection) { marketIndicesSection.style.display = "none"; marketIndicesGrid.innerHTML = ""; marketIndicesAnalysis.style.display = "none"; }
 
-        const selectedModel = modelSelect ? (modelSelect.value.trim() || "gemini-2.5-pro") : "gemini-2.5-pro";
+        const selectedModel = getSelectedModel() || defaultModel;
         const dateStr = analysisDate ? analysisDate.value : getKstDateString();
         const customQuery = customQueryInput ? customQueryInput.value.trim() : "";
 

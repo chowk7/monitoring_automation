@@ -150,14 +150,29 @@ DEFAULT_EMAIL_RECIPIENTS = list(dict.fromkeys(
 
 # Available Gemini models (for autocomplete suggestions; manual input also allowed)
 AVAILABLE_GEMINI_MODELS = [
-    {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro (기본값)"},
-    {"id": "gemini-2.0-flash", "label": "Gemini 2.0 Flash (빠름)"},
-    {"id": "gemini-2.0-flash-lite", "label": "Gemini 2.0 Flash Lite (최고속)"},
-    {"id": "gemini-1.5-pro", "label": "Gemini 1.5 Pro"},
-    {"id": "gemini-1.5-flash", "label": "Gemini 1.5 Flash"},
-    {"id": "gemini-2.5-flash-preview-04-17", "label": "Gemini 2.5 Flash Preview"},
+    {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash (기본값, 안정)"},
+    {"id": "gemini-4-carbon", "label": "Gemini 4 Carbon (최고 추론)"},
+    {"id": "gemini-4-neon", "label": "Gemini 4 Neon (고성능·빠름)"},
+    {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen (일반 작업)"},
+    {"id": "gemini-3.1-pro-preview", "label": "Gemini 3.1 Pro (프리뷰)"},
+    {"id": "gemini-3.6-flash", "label": "Gemini 3.6 Flash (안정)"},
+    {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash Lite (최고속)"},
+    {"id": "gemini-flash-latest", "label": "Gemini Flash Latest (자동 최신)"},
 ]
-DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+
+# Models from the old list that Google has shut down or deprecated; saved values are migrated
+RETIRED_GEMINI_MODELS = {
+    "gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.0-flash", "gemini-2.0-flash-lite",
+    "gemini-2.5-flash-preview-04-17", "gemini-2.5-pro", "gemini-2.5-flash",
+    "gemini-3-pro-preview", "gemini-3.1-flash-lite-preview", "gemini-4-argon",
+}
+
+# Model-name fragments that are not text-generation models (excluded from the live list)
+_NON_TEXT_MODEL_MARKERS = ("tts", "image", "live", "embedding", "transcribe", "robotics",
+                           "computer-use", "banana", "omni", "translate", "aqa")
+_live_models_cache = {"at": None, "models": None}
+_LIVE_MODELS_TTL = timedelta(hours=1)
 
 # Default tickers pre-loaded on first run (list of dicts: ticker, category, name)
 DEFAULT_TICKERS = [
@@ -380,6 +395,9 @@ def load_settings():
                 defaults.update(data)
         except Exception as e:
             logger.error(f"Error reading settings: {e}")
+    # Saved model was retired by Google -> fall back to the current default
+    if (defaults.get("gemini_model") or "").strip() in RETIRED_GEMINI_MODELS:
+        defaults["gemini_model"] = DEFAULT_GEMINI_MODEL
     return defaults
 
 
@@ -669,6 +687,58 @@ def get_settings():
     settings["default_prompt_with_articles"] = DEFAULT_PROMPT_WITH_ARTICLES
     settings["default_prompt_without_articles"] = DEFAULT_PROMPT_WITHOUT_ARTICLES
     return jsonify(settings)
+
+
+def _fetch_live_gemini_models():
+    """Return [{id, label}] of text-generation Gemini models from the API (cached), or None."""
+    now = datetime.now(timezone.utc)
+    cached_at = _live_models_cache["at"]
+    if cached_at and now - cached_at < _LIVE_MODELS_TTL:
+        return _live_models_cache["models"]
+
+    client = get_gemini_client()
+    if client is None:
+        return None
+    models = []
+    try:
+        for m in client.models.list():
+            name = (getattr(m, "name", "") or "").removeprefix("models/")
+            if not name.startswith("gemini"):
+                continue
+            if any(marker in name for marker in _NON_TEXT_MODEL_MARKERS):
+                continue
+            if name in RETIRED_GEMINI_MODELS:
+                continue
+            actions = getattr(m, "supported_actions", None) or []
+            if actions and "generateContent" not in actions:
+                continue
+            label = getattr(m, "display_name", None) or name
+            models.append({"id": name, "label": label})
+    except Exception as e:
+        logger.warning(f"Gemini 모델 목록 조회 실패, 기본 목록 사용: {e}")
+        return None
+
+    _live_models_cache["at"] = now
+    _live_models_cache["models"] = models
+    return models
+
+
+@app.route("/api/models", methods=["GET"])
+def get_models():
+    """Model choices for the dropdown: curated list first, then any other models the API key can use."""
+    live = _fetch_live_gemini_models()
+    curated = list(AVAILABLE_GEMINI_MODELS)
+    if live is None:
+        return jsonify({"models": curated, "source": "static", "default": DEFAULT_GEMINI_MODEL})
+
+    live_ids = {m["id"] for m in live}
+    curated_ids = {m["id"] for m in curated}
+    # Keep curated entries the key can actually use ("-latest" aliases are not always listed)
+    models = [m for m in curated if m["id"] in live_ids or m["id"].endswith("-latest")]
+    extras = sorted((m for m in live if m["id"] not in curated_ids), key=lambda m: m["id"], reverse=True)
+    for m in extras:
+        models.append({"id": m["id"], "label": f"{m['label']} ({m['id']})"})
+    return jsonify({"models": models or curated, "source": "api", "default": DEFAULT_GEMINI_MODEL})
 
 
 @app.route("/api/settings", methods=["POST"])

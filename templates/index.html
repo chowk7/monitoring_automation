@@ -71,20 +71,17 @@
                     <small class="settings-hint">절대 변동률이 이 값 이상인 종목만 AI 분석합니다 (기본값: 5%)</small>
                 </div>
 
-                <!-- Gemini Model Selection (수동 입력 가능) -->
+                <!-- Gemini Model Selection (드롭다운 선택 또는 직접 입력) -->
                 <div class="settings-row">
                     <label for="modelSelect">Gemini 모델</label>
-                    <input type="text" id="modelSelect" class="model-select"
-                           list="geminiModelList" placeholder="모델명 직접 입력 또는 선택"
-                           autocomplete="off" spellcheck="false">
-                    <datalist id="geminiModelList">
-                        <option value="gemini-2.5-pro">Gemini 2.5 Pro (기본값)</option>
-                        <option value="gemini-2.0-flash">Gemini 2.0 Flash (빠름)</option>
-                        <option value="gemini-2.0-flash-lite">Gemini 2.0 Flash Lite (최고속)</option>
-                        <option value="gemini-1.5-pro">Gemini 1.5 Pro</option>
-                        <option value="gemini-1.5-flash">Gemini 1.5 Flash</option>
-                        <option value="gemini-2.5-flash-preview-04-17">Gemini 2.5 Flash Preview</option>
-                    </datalist>
+                    <select id="modelSelect" class="model-select">
+                        <!-- /api/models 응답으로 채워짐 -->
+                        <option value="gemini-3.8-flash">Gemini 3.8 Flash (기본값, 안정)</option>
+                        <option value="__custom__">✏ 직접 입력…</option>
+                    </select>
+                    <input type="text" id="modelCustomInput" class="model-select"
+                           placeholder="모델 ID 입력 (예: gemini-4-carbon)"
+                           autocomplete="off" spellcheck="false" style="display:none;">
                     <button id="saveModelBtn" class="btn btn-save-model">저장</button>
                 </div>
 
