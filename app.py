@@ -13,6 +13,7 @@ from email.mime.multipart import MIMEMultipart
 from flask import Flask, render_template, request, jsonify, Response, send_file
 import requests
 from google import genai
+from google.genai import types as genai_types
 from dotenv import load_dotenv
 
 import fundamentals
@@ -517,6 +518,7 @@ def load_settings():
         "query_newsapi": "{name} stock OR {ticker}",
         "query_google": "{name} stock {ticker}",
         "query_naver": "{name} 주가",
+        "query_gemini": "{name} {ticker} 주가 뉴스",
         # Global market indices queries
         "query_market_us": "US stock market Dow Jones Nasdaq",
         "query_market_korea": "코스피 코스닥 주식시장",
@@ -532,6 +534,8 @@ def load_settings():
         "newsapi_enabled": True,
         "google_cse_enabled": True,
         "naver_enabled": True,
+        # Gemini 자체 Google 검색(grounding) — 종목마다 Gemini 호출이 1회 늘어나므로 기본 꺼짐
+        "gemini_search_enabled": False,
         "auto_schedule_enabled": False,
         "auto_schedule_time": "09:00",
     }
@@ -877,6 +881,7 @@ def get_settings():
         "newsapi": bool(NEWS_API_KEY),
         "google_cse": bool(GOOGLE_API_KEY and GOOGLE_CSE_ID),
         "naver": bool(NAVER_CLIENT_ID and NAVER_CLIENT_SECRET),
+        "gemini_search": bool(GEMINI_API_KEY),
         "gmail_read": bool(SMTP_USER and SMTP_PASSWORD and settings.get("gmail_read_enabled") and settings.get("gmail_subject_filter", "").strip()),
     }
     settings["default_prompt_with_articles"] = DEFAULT_PROMPT_WITH_ARTICLES
@@ -949,7 +954,7 @@ def update_settings():
     if "custom_query" in data:
         settings["custom_query"] = data["custom_query"]
     # News source-specific query templates
-    for key in ["query_yahoo", "query_newsapi", "query_google", "query_naver"]:
+    for key in ["query_yahoo", "query_newsapi", "query_google", "query_naver", "query_gemini"]:
         if key in data:
             settings[key] = str(data[key])[:500]
     # Global market indices queries
@@ -974,7 +979,7 @@ def update_settings():
                 settings["gmail_max_emails"] = val
         except (TypeError, ValueError):
             pass
-    for key in ["yahoo_finance_enabled", "newsapi_enabled", "google_cse_enabled", "naver_enabled"]:
+    for key in ["yahoo_finance_enabled", "newsapi_enabled", "google_cse_enabled", "naver_enabled", "gemini_search_enabled"]:
         if key in data:
             settings[key] = bool(data[key])
     if "auto_schedule_enabled" in data:
@@ -2280,6 +2285,95 @@ def search_news_articles_naver(company_name, ticker="", target_date=None, custom
         return []
 
 
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def search_news_articles_gemini(ticker, company_name, target_date=None, custom_query=None, settings=None):
+    """Find news with Gemini's own Google Search tool (grounding).
+
+    Gemini lists the articles it found, one per line ("날짜 | 매체 | 제목 | 요약"), and each
+    line is linked to the web source Google Search actually returned (grounding metadata),
+    so the result has the same shape as the other news sources.
+    """
+    client = get_gemini_client()
+    if client is None:
+        return []
+    settings = settings or {}
+    model = settings.get("gemini_model") or DEFAULT_GEMINI_MODEL
+    query_template = settings.get("query_gemini") or custom_query or company_name
+    query = build_search_query(query_template, company_name, ticker, company_name)
+    date_clause = f"{target_date} 당일 또는 그 이후에 보도된 " if target_date else "최근 "
+
+    prompt = f"""Google 검색으로 다음 검색어 관련 {date_clause}뉴스 기사를 찾아라.
+검색어: {query}
+대상: {company_name} ({ticker})
+
+규칙:
+- 주가 변동의 원인이 될 만한 기사 위주로 최대 5건.
+- 검색 결과에서 실제로 확인한 기사만 쓰고, 추측하거나 지어내지 마라.
+- 기사 1건을 한 줄로, 아래 형식으로만 출력하고 다른 말은 쓰지 마라:
+YYYY-MM-DD | 매체명 | 기사 제목 | 핵심 내용 한 문장
+- 조건에 맞는 기사가 없으면 "없음" 한 줄만 출력."""
+
+    try:
+        response = client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=genai_types.GenerateContentConfig(
+                tools=[genai_types.Tool(google_search=genai_types.GoogleSearch())],
+            ),
+        )
+        text = (response.text or "").strip()
+    except Exception as e:
+        logger.error(f"Gemini Search error for '{query}': {e}")
+        return []
+
+    # Web sources Google Search returned, and which answer text each one supports
+    candidate = (getattr(response, "candidates", None) or [None])[0]
+    grounding = getattr(candidate, "grounding_metadata", None)
+    chunks = getattr(grounding, "grounding_chunks", None) or []
+    supports = getattr(grounding, "grounding_supports", None) or []
+
+    def chunk_web(idx):
+        if 0 <= idx < len(chunks):
+            return getattr(chunks[idx], "web", None)
+        return None
+
+    articles = []
+    for line in text.splitlines():
+        parts = [p.strip() for p in line.strip().strip("-* ").split("|")]
+        if len(parts) < 3 or not parts[2]:
+            continue
+        pub_date = parts[0] if _DATE_RE.match(parts[0]) else ""
+        outlet, title = parts[1], parts[2]
+        snippet = parts[3] if len(parts) > 3 else ""
+
+        # Grounding source(s) whose supported text segment belongs to this line
+        chunk_idxs = []
+        for s in supports:
+            seg_text = (getattr(getattr(s, "segment", None), "text", "") or "").strip()
+            if seg_text and (seg_text in line or title in seg_text):
+                chunk_idxs.extend(getattr(s, "grounding_chunk_indices", None) or [])
+        webs = [w for w in (chunk_web(i) for i in chunk_idxs) if w is not None]
+        if supports and not webs:
+            continue  # not backed by any search result -> skip (possible hallucination)
+
+        link = getattr(webs[0], "uri", "") if webs else ""
+        domain = (getattr(webs[0], "domain", None) or getattr(webs[0], "title", "")) if webs else ""
+        articles.append({
+            "title": title,
+            "snippet": snippet,
+            "link": link or "",
+            "source": f"Gemini 검색 · {outlet or domain}" if (outlet or domain) else "Gemini 검색",
+            "date": pub_date,
+        })
+        if len(articles) >= 5:
+            break
+
+    logger.info(f"Gemini Search: found {len(articles)} articles for '{query}'")
+    return articles
+
+
 def _filter_gmail_memos_for_ticker(memos, ticker, company_name=""):
     """Return memos that mention the ticker or company name.
     If none match, return all memos (general memo fallback)."""
@@ -2404,7 +2498,7 @@ def read_gmail_by_subject(subject_filter, max_emails=3):
 def search_all_news_articles(ticker, company_name, trade_date, target_date=None, custom_query=None, gmail_articles=None):
     """Search news from all available sources and merge results.
 
-    Priority: Yahoo Finance (always) → NewsAPI → Google CSE → Naver (Korean news) → Gmail memos
+    Priority: Yahoo Finance (always) → NewsAPI → Google CSE → Naver (Korean news) → Gemini Search → Gmail memos
     gmail_articles: pre-fetched memo list (cached); if None, fetches from IMAP directly.
     Returns up to 10 deduplicated articles.
     """
@@ -2427,7 +2521,11 @@ def search_all_news_articles(ticker, company_name, trade_date, target_date=None,
     if NAVER_CLIENT_ID and NAVER_CLIENT_SECRET and settings.get("naver_enabled", True):
         all_articles.extend(search_news_articles_naver(company_name, ticker=ticker, target_date=target_date, custom_query=custom_query, settings=settings))
 
-    # 5. Gmail 메모 — optional (user's own memos sent to registered Gmail account)
+    # 5. Gemini 자체 Google 검색 — optional (Gemini API 키만 있으면 사용 가능, 기본 꺼짐)
+    if GEMINI_API_KEY and settings.get("gemini_search_enabled", False):
+        all_articles.extend(search_news_articles_gemini(ticker, company_name, target_date=target_date, custom_query=custom_query, settings=settings))
+
+    # 6. Gmail 메모 — optional (user's own memos sent to registered Gmail account)
     if gmail_articles is not None:
         # Use pre-cached memos, filtered to this ticker/company
         all_articles.extend(_filter_gmail_memos_for_ticker(gmail_articles, ticker, company_name))

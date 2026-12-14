@@ -275,6 +275,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 "newsapi": "queryNewsapi",
                 "google": "queryGoogle",
                 "naver": "queryNaver",
+                "gemini": "queryGemini",
                 "market_us": "queryMarketUs",
                 "market_korea": "queryMarketKorea",
                 "market_china": "queryMarketChina",
@@ -287,6 +288,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 "newsapi": "query_newsapi",
                 "google": "query_google",
                 "naver": "query_naver",
+                "gemini": "query_gemini",
                 "market_us": "query_market_us",
                 "market_korea": "query_market_korea",
                 "market_china": "query_market_china",
@@ -331,6 +333,7 @@ document.addEventListener("DOMContentLoaded", () => {
         ["newsApiEnabled", "newsapi_enabled"],
         ["googleCseEnabled", "google_cse_enabled"],
         ["naverEnabled", "naver_enabled"],
+        ["geminiSearchEnabled", "gemini_search_enabled"],
     ].forEach(([id, key]) => {
         const el = document.getElementById(id);
         if (el) {
@@ -412,6 +415,16 @@ document.addEventListener("DOMContentLoaded", () => {
                     if (naverStatusEl) naverStatusEl.textContent = available ? "" : "(API 키 없음)";
                 }
 
+                // Gemini 자체 Google 검색 — 기본 꺼짐 (명시적으로 켠 경우만 체크)
+                const geminiSearchCb = document.getElementById("geminiSearchEnabled");
+                const geminiSearchStatusEl = document.getElementById("geminiSearchStatus");
+                if (geminiSearchCb) {
+                    const available = !!data.news_sources.gemini_search;
+                    geminiSearchCb.disabled = !available;
+                    geminiSearchCb.checked = available && data.gemini_search_enabled === true;
+                    if (geminiSearchStatusEl) geminiSearchStatusEl.textContent = available ? "" : "(Gemini API 키 없음)";
+                }
+
                 // Gmail memo status badge
                 const gmailReadEl = document.getElementById("gmailReadStatus");
                 if (gmailReadEl) {
@@ -453,6 +466,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 "queryNewsapi": data.query_newsapi,
                 "queryGoogle": data.query_google,
                 "queryNaver": data.query_naver,
+                "queryGemini": data.query_gemini,
                 "queryMarketUs": data.query_market_us,
                 "queryMarketKorea": data.query_market_korea,
                 "queryMarketChina": data.query_market_china,
