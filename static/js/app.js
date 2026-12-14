@@ -129,7 +129,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
     // ─── Init ─────────────────────────────────────────────────────────────
 
-    // Set default analysis date to yesterday in KST
+    // Default to the previous KST trading weekday. Users can still select an
+    // earlier or current date for a historical/intraday analysis.
     if (analysisDate) {
         analysisDate.value = getKstYesterdayString();
     }
@@ -1465,7 +1466,8 @@ document.addEventListener("DOMContentLoaded", () => {
         if (emailCopySection) emailCopySection.style.display = "none";
 
         const selectedModel = getSelectedModel() || defaultModel;
-        const dateStr = analysisDate ? analysisDate.value : getKstDateString();
+        // 날짜 입력칸이 비어 있으면 오늘(KST)로 분석
+        const dateStr = (analysisDate && analysisDate.value) || getKstDateString();
         const customQuery = "";
         currentDisplayDate = dateStr;
         const runId = ++analysisRunId;
