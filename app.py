@@ -2,6 +2,7 @@ import os
 import gc
 import re
 import csv
+import io
 import json
 import logging
 import secrets
@@ -9,10 +10,13 @@ import smtplib
 from datetime import datetime, timedelta, timezone, date as date_cls
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from flask import Flask, render_template, request, jsonify, Response
+from flask import Flask, render_template, request, jsonify, Response, send_file
 import requests
 from google import genai
+from google.genai import types as genai_types
 from dotenv import load_dotenv
+
+import fundamentals
 
 # Memory monitoring
 try:
@@ -96,6 +100,143 @@ def gcs_upload(src_path, blob_name):
         return False
 
 
+def gcs_upload_json(obj, blob_name):
+    """Upload a JSON-serializable object directly to GCS (no local temp file)."""
+    _, bucket = _gcs_bucket()
+    if bucket is None:
+        return False
+    try:
+        blob = bucket.blob(blob_name)
+        blob.upload_from_string(json.dumps(obj, ensure_ascii=False), content_type="application/json")
+        logger.info(f"GCS: uploaded JSON -> gs://{GCS_BUCKET_NAME}/{blob_name}")
+        return True
+    except Exception as e:
+        logger.error(f"GCS JSON upload error ({blob_name}): {e}")
+        return False
+
+
+def gcs_download_json(blob_name):
+    """Download and parse a JSON blob from GCS. Returns dict or None."""
+    _, bucket = _gcs_bucket()
+    if bucket is None:
+        return None
+    try:
+        blob = bucket.blob(blob_name)
+        if not blob.exists():
+            return None
+        return json.loads(blob.download_as_text())
+    except Exception as e:
+        logger.error(f"GCS JSON download error ({blob_name}): {e}")
+        return None
+
+
+def gcs_list_blob_names(prefix):
+    """List blob names under a given prefix. Returns [] on failure."""
+    client, bucket = _gcs_bucket()
+    if bucket is None:
+        return []
+    try:
+        return [b.name for b in client.list_blobs(GCS_BUCKET_NAME, prefix=prefix)]
+    except Exception as e:
+        logger.error(f"GCS list_blobs error (prefix={prefix}): {e}")
+        return []
+
+
+RESULTS_POINTER_BLOB = "results/_pointer.json"
+RESULTS_DATE_BLOB_RE = re.compile(r"^results/(\d{4}-\d{2}-\d{2})\.json$")
+
+
+def save_results_to_gcs(date_str, payload, source="scheduled"):
+    """Persist one run's full result payload to GCS as the new default,
+    keyed by date. No-ops (with a warning) if GCS isn't configured — never
+    raises, so callers (scheduled run, manual save endpoint) stay safe."""
+    if not GCS_BUCKET_NAME:
+        logger.warning("save_results_to_gcs: GCS_BUCKET_NAME not configured, skipping")
+        return False
+    record = dict(payload)
+    record["date"] = date_str
+    record["saved_at"] = datetime.now(KST).isoformat()
+    record["source"] = source
+    ok = gcs_upload_json(record, f"results/{date_str}.json")
+    if ok:
+        gcs_upload_json(
+            {"current_date": date_str, "updated_at": record["saved_at"], "source": source},
+            RESULTS_POINTER_BLOB,
+        )
+    return ok
+
+
+def load_results_from_gcs(date_str):
+    """Load one saved date's result payload. Returns dict or None."""
+    if not GCS_BUCKET_NAME:
+        return None
+    return gcs_download_json(f"results/{date_str}.json")
+
+
+def load_latest_results_from_gcs():
+    """Load whatever the current default-pointer date's result is.
+    Returns dict or None if nothing has been saved yet."""
+    if not GCS_BUCKET_NAME:
+        return None
+    pointer = gcs_download_json(RESULTS_POINTER_BLOB)
+    if not pointer or not pointer.get("current_date"):
+        return None
+    return load_results_from_gcs(pointer["current_date"])
+
+
+def list_saved_result_dates():
+    """Return saved result dates, most recent first."""
+    if not GCS_BUCKET_NAME:
+        return []
+    names = gcs_list_blob_names("results/")
+    dates = []
+    for name in names:
+        m = RESULTS_DATE_BLOB_RE.match(name)
+        if m:
+            dates.append(m.group(1))
+    return sorted(dates, reverse=True)
+
+
+def apply_fundamentals_overrides(date_str, overrides):
+    """Merge {ticker: {field: value}} overrides (from an uploaded Excel/CSV,
+    parsed client-side) into whichever fundamentals data currently represents
+    date_str. Returns (updated_fundamentals_dict, error_message_or_None).
+
+    Two targets, matching where date_str's data currently lives:
+    - A live/just-completed manual run still in `_manual_run_cache`: merge in
+      memory only — the existing "저장" button persists it to GCS later.
+    - An already-saved GCS blob (historical date): patch and re-upload it
+      immediately, since there's no separate "save" step for that case.
+      Deliberately does NOT touch the default-pointer blob — editing a past
+      date's fundamentals shouldn't make it the new homepage default.
+    """
+    cached = _manual_run_cache.get(date_str)
+    if cached is not None:
+        target = cached
+        persist_now = False
+    else:
+        if not GCS_BUCKET_NAME:
+            return None, "GCS_BUCKET_NAME 환경변수가 설정되지 않아 과거 저장본을 불러올 수 없습니다"
+        target = load_results_from_gcs(date_str)
+        if target is None:
+            return None, "해당 날짜에 저장된 결과가 없습니다. 먼저 분석을 실행하거나 날짜를 확인해주세요."
+        persist_now = True
+
+    fundamentals_dict = target.setdefault("fundamentals", {})
+    for ticker, fields in overrides.items():
+        rec = fundamentals_dict.setdefault(
+            ticker, {key: None for key, _, _, _ in fundamentals.EXCEL_COLUMNS}
+        )
+        rec.update(fields)
+
+    if persist_now:
+        target["date"] = date_str
+        target["saved_at"] = datetime.now(KST).isoformat()
+        gcs_upload_json(target, f"results/{date_str}.json")
+
+    return target["fundamentals"], None
+
+
 def startup_sync_from_gcs():
     """On app start, pull settings.json and tickers.csv from GCS when configured.
 
@@ -119,12 +260,15 @@ NEWS_API_KEY = os.getenv("NEWS_API_KEY", "")
 NAVER_CLIENT_ID = os.getenv("NAVER_CLIENT_ID", "")
 NAVER_CLIENT_SECRET = os.getenv("NAVER_CLIENT_SECRET", "")
 
-# Email configuration
-SMTP_HOST = "smtp.gmail.com"
-SMTP_PORT = 587
-SMTP_USER = "lub2sky@gmail.com"
-SMTP_PASSWORD = "rasmdixgbznopxel"
-EMAIL_FROM = "lub2sky@gmail.com"
+# Email configuration.  The Cloud Run deployment for this service was set up
+# with an "EMAIL_*" naming convention (EMAIL_SMTP_SERVER, EMAIL_SENDER,
+# EMAIL_PASSWORD, ...) instead of the SMTP_* names documented in
+# .env.example, so accept either — SMTP_* wins if both are set.
+SMTP_HOST = os.getenv("SMTP_HOST") or os.getenv("EMAIL_SMTP_SERVER", "smtp.gmail.com")
+SMTP_PORT = int(os.getenv("SMTP_PORT") or os.getenv("EMAIL_SMTP_PORT", "587"))
+SMTP_USER = os.getenv("SMTP_USER") or os.getenv("EMAIL_SENDER", "")
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD") or os.getenv("EMAIL_PASSWORD", "")
+EMAIL_FROM = os.getenv("EMAIL_FROM") or os.getenv("EMAIL_SENDER") or SMTP_USER
 EMAIL_TO_DEFAULT = os.getenv("EMAIL_TO", "")  # comma-separated default recipients (env)
 DEFAULT_EMAIL_RECIPIENTS = list(dict.fromkeys(
     [e.strip() for e in EMAIL_TO_DEFAULT.split(",") if e.strip()]
@@ -133,14 +277,29 @@ DEFAULT_EMAIL_RECIPIENTS = list(dict.fromkeys(
 
 # Available Gemini models (for autocomplete suggestions; manual input also allowed)
 AVAILABLE_GEMINI_MODELS = [
-    {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro (기본값)"},
-    {"id": "gemini-2.0-flash", "label": "Gemini 2.0 Flash (빠름)"},
-    {"id": "gemini-2.0-flash-lite", "label": "Gemini 2.0 Flash Lite (최고속)"},
-    {"id": "gemini-1.5-pro", "label": "Gemini 1.5 Pro"},
-    {"id": "gemini-1.5-flash", "label": "Gemini 1.5 Flash"},
-    {"id": "gemini-2.5-flash-preview-04-17", "label": "Gemini 2.5 Flash Preview"},
+    {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash (기본값, 안정)"},
+    {"id": "gemini-4-carbon", "label": "Gemini 4 Carbon (최고 추론)"},
+    {"id": "gemini-4-neon", "label": "Gemini 4 Neon (고성능·빠름)"},
+    {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen (일반 작업)"},
+    {"id": "gemini-3.1-pro-preview", "label": "Gemini 3.1 Pro (프리뷰)"},
+    {"id": "gemini-3.6-flash", "label": "Gemini 3.6 Flash (안정)"},
+    {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash Lite (최고속)"},
+    {"id": "gemini-flash-latest", "label": "Gemini Flash Latest (자동 최신)"},
 ]
-DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+
+# Models from the old list that Google has shut down or deprecated; saved values are migrated
+RETIRED_GEMINI_MODELS = {
+    "gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.0-flash", "gemini-2.0-flash-lite",
+    "gemini-2.5-flash-preview-04-17", "gemini-2.5-pro", "gemini-2.5-flash",
+    "gemini-3-pro-preview", "gemini-3.1-flash-lite-preview", "gemini-4-argon",
+}
+
+# Model-name fragments that are not text-generation models (excluded from the live list)
+_NON_TEXT_MODEL_MARKERS = ("tts", "image", "live", "embedding", "transcribe", "robotics",
+                           "computer-use", "banana", "omni", "translate", "aqa")
+_live_models_cache = {"at": None, "models": None}
+_LIVE_MODELS_TTL = timedelta(hours=1)
 
 # Default tickers pre-loaded on first run (list of dicts: ticker, category, name)
 DEFAULT_TICKERS = [
@@ -296,9 +455,18 @@ _gemini_client = None
 # Scheduler singleton
 _scheduler = None
 
+# In-process cache of the most recent manual "분석 실행" run, keyed by date_str.
+# Populated incrementally by analyze_stream() as it streams (GET, unaffected by
+# the corporate network's large-POST-body block). The "결과 저장"/"이메일 전송"
+# buttons then only need to POST the date, not the full result blob, avoiding
+# the same 403 block documented in this repo's history for POST bodies.
+# Safe as a single process-wide dict: gunicorn runs --workers 1 --threads 1.
+_manual_run_cache = {}
+
 # Batch settings
 FETCH_BATCH_SIZE = 30  # Fetch tickers in batches
 ANALYSIS_BATCH_SIZE = 3  # Analyze filtered stocks in batches
+FUNDAMENTALS_BATCH_SIZE = 10  # Fetch fundamentals (KRX/DART/FMP) in batches
 
 KST = timezone(timedelta(hours=9))
 
@@ -350,6 +518,7 @@ def load_settings():
         "query_newsapi": "{name} stock OR {ticker}",
         "query_google": "{name} stock {ticker}",
         "query_naver": "{name} 주가",
+        "query_gemini": "{name} {ticker} 주가 뉴스",
         # Global market indices queries
         "query_market_us": "US stock market Dow Jones Nasdaq",
         "query_market_korea": "코스피 코스닥 주식시장",
@@ -365,6 +534,10 @@ def load_settings():
         "newsapi_enabled": True,
         "google_cse_enabled": True,
         "naver_enabled": True,
+        # Gemini 자체 Google 검색(grounding) — 종목마다 Gemini 호출이 1회 늘어나므로 기본 꺼짐
+        "gemini_search_enabled": False,
+        # 글로벌 지수 뉴스 검색 + Gemini 지수 분석 — 기본 꺼짐 (지수 등락 수치는 항상 표시)
+        "market_news_enabled": False,
         "auto_schedule_enabled": False,
         "auto_schedule_time": "09:00",
     }
@@ -375,6 +548,9 @@ def load_settings():
                 defaults.update(data)
         except Exception as e:
             logger.error(f"Error reading settings: {e}")
+    # Saved model was retired by Google -> fall back to the current default
+    if (defaults.get("gemini_model") or "").strip() in RETIRED_GEMINI_MODELS:
+        defaults["gemini_model"] = DEFAULT_GEMINI_MODEL
     return defaults
 
 
@@ -694,6 +870,11 @@ def upload_tickers_csv():
 @app.route("/api/settings", methods=["GET"])
 def get_settings():
     settings = load_settings()
+    # 프론트엔드는 이 두 값을 쓰지 않는다 — webhook_token은 /api/webhook/info
+    # 전용 엔드포인트로만 노출해야 하고, gemini_api_key는 코드 어디에서도 더
+    # 이상 읽지 않는 legacy 필드라 그대로 두면 실제 키 값이 유출된다.
+    settings.pop("webhook_token", None)
+    settings.pop("gemini_api_key", None)
     settings["available_models"] = AVAILABLE_GEMINI_MODELS
     settings["has_google_search"] = bool(GOOGLE_API_KEY and GOOGLE_CSE_ID)
     settings["has_email"] = bool(SMTP_USER and SMTP_PASSWORD)
@@ -702,11 +883,64 @@ def get_settings():
         "newsapi": bool(NEWS_API_KEY),
         "google_cse": bool(GOOGLE_API_KEY and GOOGLE_CSE_ID),
         "naver": bool(NAVER_CLIENT_ID and NAVER_CLIENT_SECRET),
+        "gemini_search": bool(GEMINI_API_KEY),
         "gmail_read": bool(SMTP_USER and SMTP_PASSWORD and settings.get("gmail_read_enabled") and settings.get("gmail_subject_filter", "").strip()),
     }
     settings["default_prompt_with_articles"] = DEFAULT_PROMPT_WITH_ARTICLES
     settings["default_prompt_without_articles"] = DEFAULT_PROMPT_WITHOUT_ARTICLES
     return jsonify(settings)
+
+
+def _fetch_live_gemini_models():
+    """Return [{id, label}] of text-generation Gemini models from the API (cached), or None."""
+    now = datetime.now(timezone.utc)
+    cached_at = _live_models_cache["at"]
+    if cached_at and now - cached_at < _LIVE_MODELS_TTL:
+        return _live_models_cache["models"]
+
+    client = get_gemini_client()
+    if client is None:
+        return None
+    models = []
+    try:
+        for m in client.models.list():
+            name = (getattr(m, "name", "") or "").removeprefix("models/")
+            if not name.startswith("gemini"):
+                continue
+            if any(marker in name for marker in _NON_TEXT_MODEL_MARKERS):
+                continue
+            if name in RETIRED_GEMINI_MODELS:
+                continue
+            actions = getattr(m, "supported_actions", None) or []
+            if actions and "generateContent" not in actions:
+                continue
+            label = getattr(m, "display_name", None) or name
+            models.append({"id": name, "label": label})
+    except Exception as e:
+        logger.warning(f"Gemini 모델 목록 조회 실패, 기본 목록 사용: {e}")
+        return None
+
+    _live_models_cache["at"] = now
+    _live_models_cache["models"] = models
+    return models
+
+
+@app.route("/api/models", methods=["GET"])
+def get_models():
+    """Model choices for the dropdown: curated list first, then any other models the API key can use."""
+    live = _fetch_live_gemini_models()
+    curated = list(AVAILABLE_GEMINI_MODELS)
+    if live is None:
+        return jsonify({"models": curated, "source": "static", "default": DEFAULT_GEMINI_MODEL})
+
+    live_ids = {m["id"] for m in live}
+    curated_ids = {m["id"] for m in curated}
+    # Keep curated entries the key can actually use ("-latest" aliases are not always listed)
+    models = [m for m in curated if m["id"] in live_ids or m["id"].endswith("-latest")]
+    extras = sorted((m for m in live if m["id"] not in curated_ids), key=lambda m: m["id"], reverse=True)
+    for m in extras:
+        models.append({"id": m["id"], "label": f"{m['label']} ({m['id']})"})
+    return jsonify({"models": models or curated, "source": "api", "default": DEFAULT_GEMINI_MODEL})
 
 
 @app.route("/api/settings", methods=["POST"])
@@ -722,7 +956,7 @@ def update_settings():
     if "custom_query" in data:
         settings["custom_query"] = data["custom_query"]
     # News source-specific query templates
-    for key in ["query_yahoo", "query_newsapi", "query_google", "query_naver"]:
+    for key in ["query_yahoo", "query_newsapi", "query_google", "query_naver", "query_gemini"]:
         if key in data:
             settings[key] = str(data[key])[:500]
     # Global market indices queries
@@ -747,7 +981,7 @@ def update_settings():
                 settings["gmail_max_emails"] = val
         except (TypeError, ValueError):
             pass
-    for key in ["yahoo_finance_enabled", "newsapi_enabled", "google_cse_enabled", "naver_enabled"]:
+    for key in ["yahoo_finance_enabled", "newsapi_enabled", "google_cse_enabled", "naver_enabled", "gemini_search_enabled", "market_news_enabled"]:
         if key in data:
             settings[key] = bool(data[key])
     if "auto_schedule_enabled" in data:
@@ -849,23 +1083,25 @@ def delete_email_recipient(email_addr):
 
 @app.route("/api/send-email", methods=["POST"])
 def send_email_report():
-    """Send analysis results via email."""
-    data = request.get_json()
-    results = data.get("results", [])
-    extra_to = data.get("extra_to", [])  # Additional one-time recipients from request
-    market_data = data.get("market_data", None)
-    all_stocks = data.get("all_stocks", None)
-    category_stats = data.get("category_stats", None)
-    current_tickers = data.get("current_tickers", None)
+    """Send analysis results via email.
 
-    # The browser sends the date used to generate these results.  Do not
-    # replace it with the server's current date, which can label historical
-    # analyses (and copied email) as the wrong day.
-    requested_date = str(data.get("date", "")).strip()
-    try:
-        report_date = date_cls.fromisoformat(requested_date) if requested_date else get_kst_today()
-    except ValueError:
-        report_date = get_kst_today()
+    요청 본문은 {"date": ..., "extra_to": [...]} 처럼 작아야 한다 — 실제 분석
+    데이터는 analyze_stream()이 채워둔 _manual_run_cache에서 가져온다. (전체
+    결과를 다시 POST로 보내면 사내 네트워크의 큰 POST 본문 차단(403)에 걸린다.)
+    """
+    data = request.get_json(force=True, silent=True) or {}
+    date_str = data.get("date", "")
+    extra_to = data.get("extra_to", [])  # Additional one-time recipients from request
+
+    cached = _manual_run_cache.get(date_str)
+    if not cached:
+        return jsonify({"error": "전송할 캐시된 분석 결과가 없습니다. 분석을 다시 실행해주세요."}), 400
+
+    results = cached.get("results") or []
+    market_data = cached.get("market_data")
+    all_stocks = cached.get("all_stocks")
+    category_stats = cached.get("category_stats")
+    current_tickers = load_tickers_from_csv()
 
     if not results:
         return jsonify({"error": "전송할 분석 결과가 없습니다"}), 400
@@ -878,13 +1114,14 @@ def send_email_report():
     if not all_recipients:
         return jsonify({"error": "수신자 이메일이 없습니다. 수신자를 추가해주세요."}), 400
 
-    # Build HTML email
-    report_date_str = report_date.isoformat()
-    m, d = report_date_str.split("-")[1], report_date_str.split("-")[2]
+    # Build HTML email.  Use the cached run's own date, not the server's
+    # current date — otherwise emailing a historical analysis mislabels it
+    # as today.
+    m, d = date_str.split("-")[1], date_str.split("-")[2]
     subject = f"[{int(m)}/{int(d)}일 종가기준] 모니터링 업체 현황"
     html_body = build_email_html(
         results,
-        report_date_str,
+        date_str,
         market_data=market_data,
         all_stocks=all_stocks,
         category_stats=category_stats,
@@ -958,6 +1195,26 @@ def sort_results_for_email(results, ticker_objects=None):
 
     decorated.sort(key=lambda item: (item[0], item[1], item[2]))
     return [item[3] for item in decorated]
+
+
+def strip_english_and_refs(text):
+    """Remove REFS:[...] tags and English-dominant lines, keeping Korean-only
+    lines. Mirrors static/js/app.js's stripEnglishAndRefs (used there for the
+    이메일 복붙용 결과 preview) so the actual sent emails match."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"REFS:\[[^\]]*\]", "", text).strip()
+    korean_lines = []
+    for line in cleaned.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        ascii_count = len(re.findall(r"[A-Za-z]", line))
+        total_chars = len(re.sub(r"\s", "", line))
+        if total_chars > 0 and ascii_count / total_chars > 0.3:
+            continue
+        korean_lines.append(line)
+    return " ".join(korean_lines).strip()
 
 
 def build_email_html(results, date_str, market_data=None, all_stocks=None, category_stats=None, ticker_objects=None):
@@ -1034,7 +1291,7 @@ def build_email_html(results, date_str, market_data=None, all_stocks=None, categ
     # Build 개별회사 section (2열 테이블 형식)
     company_rows = ""
     for r in sorted_results:
-        analysis_text = r.get("analysis", "").replace("\n", " ").strip()
+        analysis_text = strip_english_and_refs(r.get("analysis", ""))
         chg_html = fmt_chg(r["change_pct"], 1)
         company_rows += (
             f'<tr>'
@@ -1138,7 +1395,7 @@ def build_email_text(results, date_str, market_data=None, ticker_objects=None):
     if sorted_results:
         lines.append("개별회사")
         for r in sorted_results:
-            analysis_text = r.get("analysis", "").replace("\n", " ").strip()
+            analysis_text = strip_english_and_refs(r.get("analysis", ""))
             lines.append(f"- {r['name']} ({fmt_chg(r['change_pct'])}): {analysis_text}")
 
     return "\n".join(lines)
@@ -1159,21 +1416,14 @@ def get_market_indices():
     if target_date is None:
         target_date = get_kst_today()
 
+    settings = load_settings()
     if not model:
-        settings = load_settings()
         model = settings.get("gemini_model", DEFAULT_GEMINI_MODEL)
 
     indices_data = fetch_all_market_indices(target_date)
     trade_date = next((idx["date"] for idx in indices_data if idx.get("date")), str(target_date))
-    news_date_kst = str(target_date)  # News uses KST (user-selected date)
 
-    articles_by_region = {}
-    for region in MARKET_NEWS_REGIONS:
-        articles = search_market_news_for_region(region, news_date_kst, target_date)
-        if articles:
-            articles_by_region[region] = articles
-
-    analysis = analyze_market_indices_with_gemini(indices_data, articles_by_region, model=model)
+    articles_by_region, analysis = search_market_news_and_analyze(indices_data, target_date, model=model, settings=settings)
 
     return jsonify({
         "indices": indices_data,
@@ -1184,6 +1434,22 @@ def get_market_indices():
             for region, arts in articles_by_region.items()
         },
     })
+
+
+def ticker_region(ticker):
+    """티커 접미사 → 해당 시장 region. 매핑 안 되면(미국/유럽 등) None."""
+    t = ticker.upper()
+    if t.endswith((".KS", ".KQ")):
+        return "한국"
+    if t.endswith(".T"):
+        return "일본"
+    if t.endswith(".TW"):
+        return "대만"
+    if t.endswith(".HK"):
+        return "홍콩"
+    if t.endswith((".SS", ".SZ")):
+        return "중국"
+    return None
 
 
 @app.route("/api/analyze/stream", methods=["GET"])
@@ -1235,6 +1501,29 @@ def analyze_stream():
     # Custom search query (from query param, fallback to saved setting)
     custom_query = request.args.get("custom_query", "").strip() or settings.get("custom_query", "")
 
+    cache_date_str = str(target_date)
+    if not skip_market:
+        # First batch of a fresh run for this date — reset the server-side cache.
+        _manual_run_cache[cache_date_str] = {
+            "market_data": None,
+            "all_stocks": {},
+            "category_stats": {},
+            "results": [],
+            "fundamentals": {},
+            "change_threshold": change_threshold,
+            "model_used": model,
+        }
+    else:
+        _manual_run_cache.setdefault(cache_date_str, {
+            "market_data": None,
+            "all_stocks": {},
+            "category_stats": {},
+            "results": [],
+            "fundamentals": {},
+            "change_threshold": change_threshold,
+            "model_used": model,
+        })
+
     def generate():
         log_memory("STREAM START")
 
@@ -1243,26 +1532,28 @@ def analyze_stream():
             yield f"data: {json.dumps({'type': 'progress', 'message': '글로벌 지수 수집 중...'})}\n\n"
             indices_data = fetch_all_market_indices(target_date)
             trade_date_for_market = next((idx["date"] for idx in indices_data if idx.get("date")), str(target_date))
-            # News date uses KST (user-selected date) — the earliest timezone, so
-            # articles for all regions are most likely to be available.
-            news_date_kst = str(target_date)
-
-            yield f"data: {json.dumps({'type': 'progress', 'message': '글로벌 지수 뉴스 검색 중...'})}\n\n"
-            articles_by_region = {}
-            for region in MARKET_NEWS_REGIONS:
-                arts = search_market_news_for_region(region, news_date_kst, target_date)
-                if arts:
-                    articles_by_region[region] = arts
-
-            yield f"data: {json.dumps({'type': 'progress', 'message': '글로벌 지수 Gemini 분석 중...'})}\n\n"
-            market_analysis = analyze_market_indices_with_gemini(indices_data, articles_by_region, model=model)
+            # 지수 뉴스 검색 + Gemini 지수 분석 — 설정에서 켠 경우에만 (기본 꺼짐)
+            market_settings = load_settings()
+            if market_settings.get("market_news_enabled", False):
+                yield f"data: {json.dumps({'type': 'progress', 'message': '글로벌 지수 뉴스 검색 및 Gemini 분석 중...'})}\n\n"
+            articles_by_region, market_analysis = search_market_news_and_analyze(
+                indices_data, target_date, model=model, settings=market_settings)
 
             articles_by_region_slim = {
                 region: [{"title": a["title"], "link": a.get("link", ""), "source": a.get("source", ""), "date": a.get("date", "")} for a in arts[:5]]
                 for region, arts in articles_by_region.items()
             }
             yield f"data: {json.dumps({'type': 'market_indices', 'indices': indices_data, 'analysis': market_analysis, 'date': trade_date_for_market, 'articles_by_region': articles_by_region_slim})}\n\n"
+            _manual_run_cache[cache_date_str]["market_data"] = {
+                "indices": indices_data, "analysis": market_analysis, "date": trade_date_for_market,
+            }
+            # 휴장 시장 목록 — 나중 배치(skip_market=True)에서도 쓸 수 있게 캐시에 저장
+            _manual_run_cache[cache_date_str]["closed_markets"] = [
+                idx["region"] for idx in indices_data if idx.get("is_closed")
+            ]
             gc.collect()
+
+        closed_markets = set(_manual_run_cache.get(cache_date_str, {}).get("closed_markets", []))
 
         # Phase 1: Fetch all stock data in batches
         all_stocks_slim = {}
@@ -1277,17 +1568,23 @@ def analyze_stream():
             yield f"data: {json.dumps({'type': 'progress', 'message': f'주가 수집 중... ({batch_num}/{total_batches})'})}\n\n"
 
             for ticker in batch:
+                tkr_region = ticker_region(ticker)
+                is_closed_market = tkr_region is not None and tkr_region in closed_markets
                 result = fetch_single_ticker(ticker, target_date=target_date)
                 meta = ticker_meta.get(ticker, {})
+                err_msg = result.get("error", "")
+                is_market_closed = is_closed_market or result.get("is_closed", False) or ("Insufficient data" in err_msg if err_msg else False)
                 all_stocks_slim[ticker] = {
                     "name": result.get("name") or meta.get("name") or ticker,
                     "change_pct": result.get("change_pct", 0),
                     "category": meta.get("category", ""),
                 }
-                if "error" in result:
-                    all_stocks_slim[ticker]["error"] = result["error"]
+                if err_msg:
+                    all_stocks_slim[ticker]["error"] = err_msg
+                if is_market_closed:
+                    all_stocks_slim[ticker]["is_closed"] = True
 
-                if abs(result.get("change_pct", 0)) >= change_threshold:
+                if not is_market_closed and abs(result.get("change_pct", 0)) >= change_threshold:
                     filtered_list.append((ticker, result))
 
             gc.collect()
@@ -1299,7 +1596,7 @@ def analyze_stream():
             if cat not in category_stats:
                 category_stats[cat] = {"total": 0.0, "count": 0, "tickers": []}
             category_stats[cat]["tickers"].append(tkr)
-            if not info.get("error"):
+            if not info.get("error") and not info.get("is_closed"):
                 category_stats[cat]["total"] += info["change_pct"]
                 category_stats[cat]["count"] += 1
         for cat in category_stats:
@@ -1310,7 +1607,44 @@ def analyze_stream():
         # Send all_stocks data and category stats
         yield f"data: {json.dumps({'type': 'stocks', 'all_stocks': all_stocks_slim, 'category_stats': category_stats})}\n\n"
 
+        # Accumulate into the server-side cache across batched requests, then
+        # recompute category stats from the FULL accumulated all_stocks (not
+        # just this batch) so the cached snapshot reflects the whole run.
+        cached_all_stocks = _manual_run_cache[cache_date_str]["all_stocks"]
+        cached_all_stocks.update(all_stocks_slim)
+        cached_category_stats = {}
+        for tkr, info in cached_all_stocks.items():
+            cat = info.get("category") or "기타"
+            if cat not in cached_category_stats:
+                cached_category_stats[cat] = {"total": 0.0, "count": 0, "tickers": []}
+            cached_category_stats[cat]["tickers"].append(tkr)
+            if not info.get("error") and not info.get("is_closed"):
+                cached_category_stats[cat]["total"] += info["change_pct"]
+                cached_category_stats[cat]["count"] += 1
+        for cat in cached_category_stats:
+            s = cached_category_stats[cat]
+            s["avg"] = round(s["total"] / s["count"], 2) if s["count"] else 0
+            del s["total"]
+        _manual_run_cache[cache_date_str]["category_stats"] = cached_category_stats
+
         log_memory("AFTER FETCH")
+
+        # Phase 1.5: Fetch fundamentals (market cap, EV/EBITDA, revenue, etc.)
+        # for ALL tracked tickers, regardless of the change-% filter — this
+        # data feeds the Excel export and is independent of Gemini analysis.
+        fundamentals_data = {}
+        total_fund_batches = (len(ticker_objects) + FUNDAMENTALS_BATCH_SIZE - 1) // FUNDAMENTALS_BATCH_SIZE
+        for batch_idx in range(0, len(ticker_objects), FUNDAMENTALS_BATCH_SIZE):
+            batch = ticker_objects[batch_idx:batch_idx + FUNDAMENTALS_BATCH_SIZE]
+            batch_num = batch_idx // FUNDAMENTALS_BATCH_SIZE + 1
+            yield f"data: {json.dumps({'type': 'progress', 'message': f'펀더멘털 데이터 수집 중... ({batch_num}/{total_fund_batches})'})}\n\n"
+            for t in batch:
+                fundamentals_data[t["ticker"]] = fundamentals.fetch_fundamentals_for_ticker(
+                    t["ticker"], t, target_date=target_date
+                )
+            gc.collect()
+        yield f"data: {json.dumps({'type': 'fundamentals', 'fundamentals': fundamentals_data})}\n\n"
+        _manual_run_cache[cache_date_str]["fundamentals"].update(fundamentals_data)
 
         if not filtered_list:
             yield f"data: {json.dumps({'type': 'done', 'message': f'변동률 {change_threshold:g}% 이상인 종목이 없습니다.'})}\n\n"
@@ -1407,6 +1741,7 @@ def analyze_stream():
 
             # Send batch results
             yield f"data: {json.dumps({'type': 'results', 'results': batch_results})}\n\n"
+            _manual_run_cache[cache_date_str]["results"].extend(batch_results)
 
             del batch_results
             gc.collect()
@@ -1594,6 +1929,26 @@ def fetch_all_market_indices(target_date=None):
             "is_closed": data.get("is_closed", False),
         })
     return results
+
+
+def search_market_news_and_analyze(indices_data, target_date, model=None, settings=None):
+    """Search news for each market region and let Gemini summarize the index moves.
+
+    Off by default (settings "market_news_enabled"): then nothing is searched and no Gemini
+    call is made — the index numbers are still shown, only the news-based analysis is skipped.
+    Returns (articles_by_region, analysis_text).
+    """
+    settings = settings if settings is not None else load_settings()
+    if not settings.get("market_news_enabled", False):
+        return {}, ""
+    news_date_kst = str(target_date)  # News uses KST (user-selected date)
+    articles_by_region = {}
+    for region in MARKET_NEWS_REGIONS:
+        arts = search_market_news_for_region(region, news_date_kst, target_date)
+        if arts:
+            articles_by_region[region] = arts
+    analysis = analyze_market_indices_with_gemini(indices_data, articles_by_region, model=model)
+    return articles_by_region, analysis
 
 
 def search_market_news_for_region(region, trade_date, target_date=None):
@@ -1938,6 +2293,95 @@ def search_news_articles_naver(company_name, ticker="", target_date=None, custom
         return []
 
 
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def search_news_articles_gemini(ticker, company_name, target_date=None, custom_query=None, settings=None):
+    """Find news with Gemini's own Google Search tool (grounding).
+
+    Gemini lists the articles it found, one per line ("날짜 | 매체 | 제목 | 요약"), and each
+    line is linked to the web source Google Search actually returned (grounding metadata),
+    so the result has the same shape as the other news sources.
+    """
+    client = get_gemini_client()
+    if client is None:
+        return []
+    settings = settings or {}
+    model = settings.get("gemini_model") or DEFAULT_GEMINI_MODEL
+    query_template = settings.get("query_gemini") or custom_query or company_name
+    query = build_search_query(query_template, company_name, ticker, company_name)
+    date_clause = f"{target_date} 당일 또는 그 이후에 보도된 " if target_date else "최근 "
+
+    prompt = f"""Google 검색으로 다음 검색어 관련 {date_clause}뉴스 기사를 찾아라.
+검색어: {query}
+대상: {company_name} ({ticker})
+
+규칙:
+- 주가 변동의 원인이 될 만한 기사 위주로 최대 5건.
+- 검색 결과에서 실제로 확인한 기사만 쓰고, 추측하거나 지어내지 마라.
+- 기사 1건을 한 줄로, 아래 형식으로만 출력하고 다른 말은 쓰지 마라:
+YYYY-MM-DD | 매체명 | 기사 제목 | 핵심 내용 한 문장
+- 조건에 맞는 기사가 없으면 "없음" 한 줄만 출력."""
+
+    try:
+        response = client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=genai_types.GenerateContentConfig(
+                tools=[genai_types.Tool(google_search=genai_types.GoogleSearch())],
+            ),
+        )
+        text = (response.text or "").strip()
+    except Exception as e:
+        logger.error(f"Gemini Search error for '{query}': {e}")
+        return []
+
+    # Web sources Google Search returned, and which answer text each one supports
+    candidate = (getattr(response, "candidates", None) or [None])[0]
+    grounding = getattr(candidate, "grounding_metadata", None)
+    chunks = getattr(grounding, "grounding_chunks", None) or []
+    supports = getattr(grounding, "grounding_supports", None) or []
+
+    def chunk_web(idx):
+        if 0 <= idx < len(chunks):
+            return getattr(chunks[idx], "web", None)
+        return None
+
+    articles = []
+    for line in text.splitlines():
+        parts = [p.strip() for p in line.strip().strip("-* ").split("|")]
+        if len(parts) < 3 or not parts[2]:
+            continue
+        pub_date = parts[0] if _DATE_RE.match(parts[0]) else ""
+        outlet, title = parts[1], parts[2]
+        snippet = parts[3] if len(parts) > 3 else ""
+
+        # Grounding source(s) whose supported text segment belongs to this line
+        chunk_idxs = []
+        for s in supports:
+            seg_text = (getattr(getattr(s, "segment", None), "text", "") or "").strip()
+            if seg_text and (seg_text in line or title in seg_text):
+                chunk_idxs.extend(getattr(s, "grounding_chunk_indices", None) or [])
+        webs = [w for w in (chunk_web(i) for i in chunk_idxs) if w is not None]
+        if supports and not webs:
+            continue  # not backed by any search result -> skip (possible hallucination)
+
+        link = getattr(webs[0], "uri", "") if webs else ""
+        domain = (getattr(webs[0], "domain", None) or getattr(webs[0], "title", "")) if webs else ""
+        articles.append({
+            "title": title,
+            "snippet": snippet,
+            "link": link or "",
+            "source": f"Gemini 검색 · {outlet or domain}" if (outlet or domain) else "Gemini 검색",
+            "date": pub_date,
+        })
+        if len(articles) >= 5:
+            break
+
+    logger.info(f"Gemini Search: found {len(articles)} articles for '{query}'")
+    return articles
+
+
 def _filter_gmail_memos_for_ticker(memos, ticker, company_name=""):
     """Return memos that mention the ticker or company name.
     If none match, return all memos (general memo fallback)."""
@@ -2062,7 +2506,7 @@ def read_gmail_by_subject(subject_filter, max_emails=3):
 def search_all_news_articles(ticker, company_name, trade_date, target_date=None, custom_query=None, gmail_articles=None):
     """Search news from all available sources and merge results.
 
-    Priority: Yahoo Finance (always) → NewsAPI → Google CSE → Naver (Korean news) → Gmail memos
+    Priority: Yahoo Finance (always) → NewsAPI → Google CSE → Naver (Korean news) → Gemini Search → Gmail memos
     gmail_articles: pre-fetched memo list (cached); if None, fetches from IMAP directly.
     Returns up to 10 deduplicated articles.
     """
@@ -2085,7 +2529,11 @@ def search_all_news_articles(ticker, company_name, trade_date, target_date=None,
     if NAVER_CLIENT_ID and NAVER_CLIENT_SECRET and settings.get("naver_enabled", True):
         all_articles.extend(search_news_articles_naver(company_name, ticker=ticker, target_date=target_date, custom_query=custom_query, settings=settings))
 
-    # 5. Gmail 메모 — optional (user's own memos sent to registered Gmail account)
+    # 5. Gemini 자체 Google 검색 — optional (Gemini API 키만 있으면 사용 가능, 기본 꺼짐)
+    if GEMINI_API_KEY and settings.get("gemini_search_enabled", False):
+        all_articles.extend(search_news_articles_gemini(ticker, company_name, target_date=target_date, custom_query=custom_query, settings=settings))
+
+    # 6. Gmail 메모 — optional (user's own memos sent to registered Gmail account)
     if gmail_articles is not None:
         # Use pre-cached memos, filtered to this ticker/company
         all_articles.extend(_filter_gmail_memos_for_ticker(gmail_articles, ticker, company_name))
@@ -2210,14 +2658,8 @@ def run_scheduled_analysis(target_date=None):
         logger.info("Fetching market indices...")
         indices_data = fetch_all_market_indices(target_date)
         trade_date_str = next((i["date"] for i in indices_data if i.get("date")), str(target_date))
-        # News date uses KST (target_date) — earliest timezone, so articles are most likely available
-        news_date_kst = str(target_date)
-        articles_by_region = {}
-        for region in MARKET_NEWS_REGIONS:
-            arts = search_market_news_for_region(region, news_date_kst, target_date)
-            if arts:
-                articles_by_region[region] = arts
-        market_analysis = analyze_market_indices_with_gemini(indices_data, articles_by_region, model=model)
+        # 지수 뉴스 검색 + Gemini 지수 분석 — 설정에서 켠 경우에만 (기본 꺼짐)
+        _, market_analysis = search_market_news_and_analyze(indices_data, target_date, model=model, settings=settings)
         market_data = {"indices": indices_data, "analysis": market_analysis, "date": trade_date_str}
         gc.collect()
 
@@ -2226,21 +2668,6 @@ def run_scheduled_analysis(target_date=None):
         for idx in indices_data:
             if idx.get("is_closed"):
                 closed_markets.add(idx["region"])
-
-        # 티커suffix → 시장region 매핑
-        def ticker_region(ticker):
-            t = ticker.upper()
-            if t.endswith((".KS", ".KQ")):
-                return "한국"
-            if t.endswith(".T"):
-                return "일본"
-            if t.endswith(".TW"):
-                return "대만"
-            if t.endswith(".HK"):
-                return "홍콩"
-            if t.endswith((".SS", ".SZ")):
-                return "중국"
-            return None  # 미국/유럽 등
 
         # Phase 1: 종목 데이터 수집 + 필터링
         logger.info("Fetching ticker data...")
@@ -2269,7 +2696,9 @@ def run_scheduled_analysis(target_date=None):
             # 휴장이 아닌 종목을 대상으로 필터링
             if not is_market_closed and abs(result.get("change_pct", 0)) >= change_threshold:
                 filtered_list.append((tkr, result))
-        filtered_list.sort(key=lambda x: abs(x[1].get("change_pct", 0)), reverse=True)
+        # Sort by ticker registration order (matches 분석 실행/UI ordering)
+        ticker_order = {t["ticker"]: i for i, t in enumerate(ticker_objects)}
+        filtered_list.sort(key=lambda x: ticker_order.get(x[0], 9999))
         # 카테고리별 평균 등락률 계산
         category_stats = {}
         for tkr, info in all_stocks.items():
@@ -2285,6 +2714,17 @@ def run_scheduled_analysis(target_date=None):
             del s["total"]
         logger.info(f"Filtered {len(filtered_list)} tickers above threshold {change_threshold}%")
         gc.collect()
+
+        # Phase 1.5: 펀더멘털 데이터 수집 (전체 종목 대상, 필터링 무관 — 엑셀 다운로드용)
+        logger.info("Fetching fundamentals data...")
+        fundamentals_data = {}
+        for batch_idx in range(0, len(ticker_objects), FUNDAMENTALS_BATCH_SIZE):
+            batch = ticker_objects[batch_idx:batch_idx + FUNDAMENTALS_BATCH_SIZE]
+            for t in batch:
+                fundamentals_data[t["ticker"]] = fundamentals.fetch_fundamentals_for_ticker(
+                    t["ticker"], t, target_date=target_date
+                )
+            gc.collect()
 
         # Phase 2: 종목별 뉴스 + Gemini 분석
         # Fetch Gmail memos once before the per-stock loop (avoids repeated IMAP connections)
@@ -2322,36 +2762,60 @@ def run_scheduled_analysis(target_date=None):
                 logger.error(f"Scheduled analysis error for {ticker}: {e}")
             gc.collect()
 
-        # Phase 3: 이메일 전송
+        # Phase 3: 이메일 전송.  SMTP 실패(자격증명 만료 등)가 나도 아래 Phase 4
+        # GCS 저장은 반드시 실행되어야 하므로, 이 블록만 따로 감싼다 — 그렇지
+        # 않으면 예외가 함수 전체를 중단시켜 분석 결과가 통째로 유실된다.
         date_str = str(target_date)
-        html_body = build_email_html(
-            results,
-            date_str,
-            market_data=market_data,
-            all_stocks=all_stocks,
-            category_stats=category_stats,
-            ticker_objects=ticker_objects,
-        )
         all_recipients = list(set(DEFAULT_EMAIL_RECIPIENTS + settings.get("email_recipients", [])))
+        sent = False
+        email_error = None
         if not all_recipients:
             logger.warning("Scheduled analysis: no recipients configured, skipping email")
-            return {"status": "done", "sent": False, "reason": "no recipients", "results_count": len(results)}
+        else:
+            try:
+                html_body = build_email_html(
+                    results,
+                    date_str,
+                    market_data=market_data,
+                    all_stocks=all_stocks,
+                    category_stats=category_stats,
+                    ticker_objects=ticker_objects,
+                )
+                m2, d2 = date_str.split("-")[1], date_str.split("-")[2]
+                subject = f"[{int(m2)}/{int(d2)}일 종가기준] 모니터링 업체 현황"
+                msg = MIMEMultipart("alternative")
+                msg["Subject"] = subject
+                msg["From"] = EMAIL_FROM
+                msg["To"] = ", ".join(all_recipients)
+                msg.attach(MIMEText(html_body, "html", "utf-8"))
+                with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
+                    server.ehlo()
+                    server.starttls()
+                    server.login(SMTP_USER, SMTP_PASSWORD)
+                    server.sendmail(SMTP_USER, all_recipients, msg.as_string())
+                sent = True
+                logger.info(f"Scheduled analysis complete: {len(results)} results, email sent to {all_recipients}")
+            except Exception as e:
+                email_error = str(e)
+                logger.error(f"Scheduled analysis: email send failed: {e}", exc_info=True)
 
-        m2, d2 = date_str.split("-")[1], date_str.split("-")[2]
-        subject = f"[{int(m2)}/{int(d2)}일 종가기준] 모니터링 업체 현황"
-        msg = MIMEMultipart("alternative")
-        msg["Subject"] = subject
-        msg["From"] = EMAIL_FROM
-        msg["To"] = ", ".join(all_recipients)
-        msg.attach(MIMEText(html_body, "html", "utf-8"))
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
-            server.ehlo()
-            server.starttls()
-            server.login(SMTP_USER, SMTP_PASSWORD)
-            server.sendmail(SMTP_USER, all_recipients, msg.as_string())
+        # Phase 4: GCS에 결과 저장 (이메일 성공 여부와 무관하게 항상 실행 — 홈페이지 기본값이 됨)
+        save_results_to_gcs(date_str, {
+            "market_data": market_data,
+            "all_stocks": all_stocks,
+            "category_stats": category_stats,
+            "results": results,
+            "fundamentals": fundamentals_data,
+            "change_threshold": change_threshold,
+            "model_used": model,
+        }, source="scheduled")
 
-        logger.info(f"Scheduled analysis complete: {len(results)} results, email sent to {all_recipients}")
-        return {"status": "done", "sent": True, "recipients": all_recipients, "results_count": len(results), "date": date_str}
+        return {
+            "status": "done", "sent": sent,
+            "reason": email_error if email_error else (None if sent else "no recipients"),
+            "recipients": all_recipients if sent else [],
+            "results_count": len(results), "date": date_str,
+        }
 
     except Exception as e:
         logger.error(f"Scheduled analysis failed: {e}", exc_info=True)
@@ -2367,6 +2831,38 @@ def _get_or_create_webhook_token():
         settings["webhook_token"] = token
         save_settings(settings)
     return token
+
+
+@app.route("/api/google-cse/test", methods=["GET"])
+def google_cse_test():
+    """Google CSE 직접 호출 테스트 — 설정상 활성화 여부가 아니라 실제 검색
+    호출이 성공하는지, 실패한다면 구글이 뭐라고 하는지(권한/할당량/CSE 설정
+    오류) 확인하기 위한 진단용. search_news_articles_google()은 실패 시
+    조용히 빈 리스트만 반환하도록 되어 있어 실제 원인을 알 수 없다."""
+    if not GOOGLE_API_KEY or not GOOGLE_CSE_ID:
+        return jsonify({"ok": False, "error": "GOOGLE_API_KEY 또는 GOOGLE_CSE_ID가 설정되지 않았습니다."}), 400
+    query = request.args.get("q", "삼성전자 주가")
+    try:
+        resp = requests.get(
+            "https://www.googleapis.com/customsearch/v1",
+            params={"key": GOOGLE_API_KEY, "cx": GOOGLE_CSE_ID, "q": query, "num": 5},
+            timeout=10,
+        )
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        return jsonify({
+            "ok": resp.status_code == 200,
+            "status_code": resp.status_code,
+            "query": query,
+            "cx": GOOGLE_CSE_ID,
+            "result_count": len(data.get("items", [])),
+            "titles": [item.get("title") for item in data.get("items", [])],
+            "google_error": data.get("error"),
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
 
 
 @app.route("/api/gcs/status", methods=["GET"])
@@ -2399,6 +2895,175 @@ def gcs_save():
 
     success = all(results.values())
     return jsonify({"success": success, "uploaded": results, "bucket": GCS_BUCKET_NAME}), (200 if success else 500)
+
+
+# ─── Saved Results (date-indexed GCS store) ───────────────────────────────────
+
+@app.route("/api/results/latest", methods=["GET"])
+def results_latest():
+    """홈페이지 기본값 — 가장 최근 저장(포인터가 가리키는) 결과."""
+    if not GCS_BUCKET_NAME:
+        return jsonify({"available": False, "reason": "GCS not configured"})
+    data = load_latest_results_from_gcs()
+    if not data:
+        return jsonify({"available": False})
+    data["available"] = True
+    return jsonify(data)
+
+
+@app.route("/api/results/dates", methods=["GET"])
+def results_dates():
+    """저장된 날짜 목록 (최신순)."""
+    return jsonify({"dates": list_saved_result_dates()})
+
+
+@app.route("/api/results/ticker-history", methods=["GET"])
+def results_ticker_history():
+    """특정 종목의 등락율/등락 원인을 기간 내 저장된 날짜별로 조회."""
+    ticker = request.args.get("ticker", "").strip().upper()
+    start_str = request.args.get("start", "")
+    end_str = request.args.get("end", "")
+
+    if not ticker:
+        return jsonify({"error": "종목(ticker)을 지정해주세요"}), 400
+    try:
+        date_cls.fromisoformat(start_str)
+        date_cls.fromisoformat(end_str)
+    except ValueError:
+        return jsonify({"error": "잘못된 날짜 형식입니다 (YYYY-MM-DD)"}), 400
+    if start_str > end_str:
+        return jsonify({"error": "시작일이 종료일보다 늦을 수 없습니다"}), 400
+
+    all_dates = list_saved_result_dates()
+    in_range = sorted((d for d in all_dates if start_str <= d <= end_str), reverse=True)
+
+    rows = []
+    for date_str in in_range:
+        data = load_results_from_gcs(date_str)
+        if not data:
+            continue
+        stock_info = (data.get("all_stocks") or {}).get(ticker)
+        if not stock_info:
+            continue
+        analysis_entry = next(
+            (r for r in (data.get("results") or []) if r.get("ticker") == ticker), None
+        )
+        rows.append({
+            "date": date_str,
+            "name": stock_info.get("name", ticker),
+            "change_pct": stock_info.get("change_pct"),
+            "error": stock_info.get("error"),
+            "analyzed": analysis_entry is not None,
+            "analysis": analysis_entry.get("analysis") if analysis_entry else None,
+        })
+
+    return jsonify({"ticker": ticker, "rows": rows})
+
+
+@app.route("/api/results/<date_str>", methods=["GET"])
+def results_by_date(date_str):
+    """특정 날짜의 저장된 결과 조회 (읽기 전용)."""
+    try:
+        date_cls.fromisoformat(date_str)
+    except ValueError:
+        return jsonify({"error": "잘못된 날짜 형식입니다 (YYYY-MM-DD)"}), 400
+    data = load_results_from_gcs(date_str)
+    if not data:
+        return jsonify({"error": f"{date_str} 저장된 결과가 없습니다"}), 404
+    data["available"] = True
+    return jsonify(data)
+
+
+@app.route("/api/results/save", methods=["POST"])
+def results_save():
+    """수동 실행("분석 실행") 결과를 새 기본값으로 저장.
+
+    요청 본문은 날짜값만 담은 작은 JSON({"date": ...})이어야 한다 — 실제 분석
+    데이터는 analyze_stream()이 스트리밍하면서 이미 _manual_run_cache에 쌓아둔
+    것을 그대로 사용한다. (전체 결과를 다시 POST로 보내면 사내 네트워크의 큰
+    POST 본문 차단(403)에 걸리는 문제가 있어 이렇게 구조를 바꿨다.)
+    """
+    if not GCS_BUCKET_NAME:
+        return jsonify({"error": "GCS_BUCKET_NAME 환경변수가 설정되지 않았습니다"}), 400
+    if not HAS_GCS:
+        return jsonify({"error": "google-cloud-storage 패키지가 설치되지 않았습니다"}), 500
+
+    body = request.get_json(force=True, silent=True) or {}
+    date_str = body.get("date") or str(get_kst_today())
+    try:
+        date_cls.fromisoformat(date_str)
+    except ValueError:
+        return jsonify({"error": "잘못된 날짜 형식입니다 (YYYY-MM-DD)"}), 400
+
+    payload = _manual_run_cache.get(date_str)
+    if not payload:
+        return jsonify({"error": "저장할 캐시된 분석 결과가 없습니다. 분석을 다시 실행해주세요."}), 400
+
+    ok = save_results_to_gcs(date_str, payload, source="manual")
+    if not ok:
+        return jsonify({"error": "GCS 저장에 실패했습니다"}), 500
+    return jsonify({"success": True, "date": date_str})
+
+
+@app.route("/api/results/fundamentals-override", methods=["POST"])
+def results_fundamentals_override():
+    """엑셀/CSV 업로드로 종목별 펀더멘털 값을 수동 보정.
+
+    파일 자체는 절대 서버로 전송하지 않는다 — 브라우저에서 파싱한 뒤 티커
+    소수개씩 청크로 나눠 이 라우트를 여러 번 호출한다(본문은
+    {"date": ..., "overrides": {ticker: {field: value}}} 수준으로 작게 유지 —
+    큰 POST 본문이 사내 네트워크에서 차단되는 문제를 피하기 위함).
+    """
+    body = request.get_json(force=True, silent=True) or {}
+    date_str = body.get("date", "")
+    overrides = body.get("overrides") or {}
+    try:
+        date_cls.fromisoformat(date_str)
+    except ValueError:
+        return jsonify({"error": "잘못된 날짜 형식입니다 (YYYY-MM-DD)"}), 400
+    if not overrides:
+        return jsonify({"error": "적용할 값이 없습니다"}), 400
+
+    updated, err = apply_fundamentals_overrides(date_str, overrides)
+    if err:
+        return jsonify({"error": err}), 400
+    return jsonify({"success": True, "updated_count": len(overrides)})
+
+
+@app.route("/api/export/excel", methods=["GET"])
+def export_excel():
+    """저장된 결과의 펀더멘털 데이터를 엑셀(.xlsx)로 다운로드."""
+    date_str = request.args.get("date", "")
+    if not date_str:
+        pointer = gcs_download_json(RESULTS_POINTER_BLOB) if GCS_BUCKET_NAME else None
+        date_str = pointer.get("current_date") if pointer else None
+        if not date_str:
+            return jsonify({"error": "저장된 결과가 없습니다"}), 400
+    try:
+        date_cls.fromisoformat(date_str)
+    except ValueError:
+        return jsonify({"error": "잘못된 날짜 형식입니다 (YYYY-MM-DD)"}), 400
+
+    # 방금 실행했지만 아직 "저장"하지 않은 결과도 다운로드할 수 있어야 하므로
+    # 먼저 인메모리 캐시를 확인하고, 없으면 GCS에 저장된 과거 결과를 본다.
+    data = _manual_run_cache.get(date_str) or load_results_from_gcs(date_str)
+    if not data:
+        return jsonify({"error": f"{date_str} 저장된 결과가 없습니다"}), 404
+    fundamentals_data = data.get("fundamentals")
+    if not fundamentals_data:
+        return jsonify({"error": f"{date_str} 결과에는 펀더멘털 데이터가 없습니다 (이 기능 추가 이전 결과)"}), 400
+
+    ticker_objects = load_tickers_from_csv()
+    wb = fundamentals.build_fundamentals_workbook(fundamentals_data, ticker_objects)
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return send_file(
+        buf,
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        as_attachment=True,
+        download_name=f"fundamentals_{date_str}.xlsx",
+    )
 
 
 @app.route("/api/webhook/info", methods=["GET"])

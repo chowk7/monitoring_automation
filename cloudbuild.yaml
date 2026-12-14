@@ -17,6 +17,10 @@ steps:
       - '--platform'
       - 'managed'
       - '--allow-unauthenticated'
+      - '--timeout'
+      - '600'
+      - '--min-instances'
+      - '1'
 
 options:
   logging: CLOUD_LOGGING_ONLY
