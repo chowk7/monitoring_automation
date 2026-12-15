@@ -126,6 +126,8 @@ document.addEventListener("DOMContentLoaded", () => {
     let analysisRunId = 0;
     // 이메일 복붙 양식(미리보기 + 클립보드)의 글꼴 크기 — 전부 이 값으로 통일
     const EMAIL_COPY_FONT_SIZE = "10pt";
+    // 종목별 엑셀표 사용 여부 — /api/settings의 fundamentals_enabled로 갱신 (기본 꺼짐)
+    let fundamentalsEnabled = false;
 
     const CLIENT_ANALYSIS_BATCH_SIZE = 25;
 
@@ -378,6 +380,13 @@ document.addEventListener("DOMContentLoaded", () => {
             await loadModelOptions();
             if (modelSelect) {
                 setSelectedModel(data.gemini_model || defaultModel);
+            }
+
+            // 종목별 엑셀표 — 켜져 있으면 설정 로드 전에 그려진 결과도 다시 표시
+            const wasFundamentalsEnabled = fundamentalsEnabled;
+            fundamentalsEnabled = data.fundamentals_enabled === true;
+            if (fundamentalsEnabled && !wasFundamentalsEnabled) {
+                renderFundamentalsTable(currentFundamentals);
             }
 
             // 글로벌 지수 뉴스 검색 — 기본 꺼짐 (명시적으로 켠 경우만 체크)
@@ -1772,7 +1781,8 @@ document.addEventListener("DOMContentLoaded", () => {
     function renderFundamentalsTable(fundamentals) {
         if (!fundamentalsTableSection || !fundamentalsTable || !fundamentalsTableBody) return;
         const tickers = Object.keys(fundamentals || {});
-        if (tickers.length === 0) {
+        // 종목별 엑셀표 비활성(서버 FUNDAMENTALS_ENABLED=false)이면 저장된 과거 결과에 데이터가 있어도 숨김
+        if (!fundamentalsEnabled || tickers.length === 0) {
             fundamentalsTableSection.style.display = "none";
             return;
         }
