@@ -467,6 +467,8 @@ _manual_run_cache = {}
 FETCH_BATCH_SIZE = 30  # Fetch tickers in batches
 ANALYSIS_BATCH_SIZE = 3  # Analyze filtered stocks in batches
 FUNDAMENTALS_BATCH_SIZE = 10  # Fetch fundamentals (KRX/DART/FMP) in batches
+# 종목별 엑셀표(펀더멘털 수집 + 화면 표시) — 기본 비활성. 다시 쓰려면 환경변수 FUNDAMENTALS_ENABLED=true
+FUNDAMENTALS_ENABLED = os.getenv("FUNDAMENTALS_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
 
 KST = timezone(timedelta(hours=9))
 
@@ -876,6 +878,7 @@ def get_settings():
     settings.pop("webhook_token", None)
     settings.pop("gemini_api_key", None)
     settings["available_models"] = AVAILABLE_GEMINI_MODELS
+    settings["fundamentals_enabled"] = FUNDAMENTALS_ENABLED
     settings["has_google_search"] = bool(GOOGLE_API_KEY and GOOGLE_CSE_ID)
     settings["has_email"] = bool(SMTP_USER and SMTP_PASSWORD)
     settings["news_sources"] = {
@@ -1218,7 +1221,7 @@ def strip_english_and_refs(text):
 
 
 def build_email_html(results, date_str, market_data=None, all_stocks=None, category_stats=None, ticker_objects=None):
-    """Build HTML email in 맑은고딕 10.5pt with 시장/개별회사 sections."""
+    """Build HTML email in 맑은고딕 10pt with 시장/개별회사 sections."""
     from datetime import date as date_cls
 
     INDEX_DISPLAY_NAMES = {
@@ -1260,7 +1263,8 @@ def build_email_html(results, date_str, market_data=None, all_stocks=None, categ
     except Exception:
         date_label = date_str
 
-    font_style = "font-family:'맑은고딕',Malgun Gothic,Arial,sans-serif;font-size:10.5pt;"
+    # 메일 전체 글꼴 크기 10pt 통일 (웹 화면의 이메일 복붙 양식과 동일)
+    font_style = "font-family:'맑은고딕',Malgun Gothic,Arial,sans-serif;font-size:10pt;"
     sorted_results = sort_results_for_email(results, ticker_objects=ticker_objects)
 
     # Build 시장 section
@@ -1295,8 +1299,9 @@ def build_email_html(results, date_str, market_data=None, all_stocks=None, categ
         chg_html = fmt_chg(r["change_pct"], 1)
         company_rows += (
             f'<tr>'
-            f'<td style="border:none;vertical-align:top;white-space:nowrap;padding:2px 8px 2px 0;color:#333;">- {r["name"]} ({chg_html}) :</td>'
-            f'<td style="border:none;vertical-align:top;padding:2px 0;color:#333;">{analysis_text}</td>'
+            # Outlook 등은 표 안에서 글꼴을 상속하지 않을 수 있어 칸마다 지정
+            f'<td style="border:none;vertical-align:top;white-space:nowrap;padding:2px 8px 2px 0;color:#333;{font_style}">- {r["name"]} ({chg_html}) :</td>'
+            f'<td style="border:none;vertical-align:top;padding:2px 0;color:#333;{font_style}">{analysis_text}</td>'
             f'</tr>'
         )
     company_table = f'<table style="border-collapse:collapse;border:none;{font_style}width:100%;">{company_rows}</table>' if company_rows else ""
@@ -1632,19 +1637,21 @@ def analyze_stream():
         # Phase 1.5: Fetch fundamentals (market cap, EV/EBITDA, revenue, etc.)
         # for ALL tracked tickers, regardless of the change-% filter — this
         # data feeds the Excel export and is independent of Gemini analysis.
-        fundamentals_data = {}
-        total_fund_batches = (len(ticker_objects) + FUNDAMENTALS_BATCH_SIZE - 1) // FUNDAMENTALS_BATCH_SIZE
-        for batch_idx in range(0, len(ticker_objects), FUNDAMENTALS_BATCH_SIZE):
-            batch = ticker_objects[batch_idx:batch_idx + FUNDAMENTALS_BATCH_SIZE]
-            batch_num = batch_idx // FUNDAMENTALS_BATCH_SIZE + 1
-            yield f"data: {json.dumps({'type': 'progress', 'message': f'펀더멘털 데이터 수집 중... ({batch_num}/{total_fund_batches})'})}\n\n"
-            for t in batch:
-                fundamentals_data[t["ticker"]] = fundamentals.fetch_fundamentals_for_ticker(
-                    t["ticker"], t, target_date=target_date
-                )
-            gc.collect()
-        yield f"data: {json.dumps({'type': 'fundamentals', 'fundamentals': fundamentals_data})}\n\n"
-        _manual_run_cache[cache_date_str]["fundamentals"].update(fundamentals_data)
+        # (종목별 엑셀표 비활성 시 건너뜀 — FUNDAMENTALS_ENABLED)
+        if FUNDAMENTALS_ENABLED:
+            fundamentals_data = {}
+            total_fund_batches = (len(ticker_objects) + FUNDAMENTALS_BATCH_SIZE - 1) // FUNDAMENTALS_BATCH_SIZE
+            for batch_idx in range(0, len(ticker_objects), FUNDAMENTALS_BATCH_SIZE):
+                batch = ticker_objects[batch_idx:batch_idx + FUNDAMENTALS_BATCH_SIZE]
+                batch_num = batch_idx // FUNDAMENTALS_BATCH_SIZE + 1
+                yield f"data: {json.dumps({'type': 'progress', 'message': f'펀더멘털 데이터 수집 중... ({batch_num}/{total_fund_batches})'})}\n\n"
+                for t in batch:
+                    fundamentals_data[t["ticker"]] = fundamentals.fetch_fundamentals_for_ticker(
+                        t["ticker"], t, target_date=target_date
+                    )
+                gc.collect()
+            yield f"data: {json.dumps({'type': 'fundamentals', 'fundamentals': fundamentals_data})}\n\n"
+            _manual_run_cache[cache_date_str]["fundamentals"].update(fundamentals_data)
 
         if not filtered_list:
             yield f"data: {json.dumps({'type': 'done', 'message': f'변동률 {change_threshold:g}% 이상인 종목이 없습니다.'})}\n\n"
@@ -2716,15 +2723,17 @@ def run_scheduled_analysis(target_date=None):
         gc.collect()
 
         # Phase 1.5: 펀더멘털 데이터 수집 (전체 종목 대상, 필터링 무관 — 엑셀 다운로드용)
-        logger.info("Fetching fundamentals data...")
+        # (종목별 엑셀표 비활성 시 건너뜀 — FUNDAMENTALS_ENABLED)
         fundamentals_data = {}
-        for batch_idx in range(0, len(ticker_objects), FUNDAMENTALS_BATCH_SIZE):
-            batch = ticker_objects[batch_idx:batch_idx + FUNDAMENTALS_BATCH_SIZE]
-            for t in batch:
-                fundamentals_data[t["ticker"]] = fundamentals.fetch_fundamentals_for_ticker(
-                    t["ticker"], t, target_date=target_date
-                )
-            gc.collect()
+        if FUNDAMENTALS_ENABLED:
+            logger.info("Fetching fundamentals data...")
+            for batch_idx in range(0, len(ticker_objects), FUNDAMENTALS_BATCH_SIZE):
+                batch = ticker_objects[batch_idx:batch_idx + FUNDAMENTALS_BATCH_SIZE]
+                for t in batch:
+                    fundamentals_data[t["ticker"]] = fundamentals.fetch_fundamentals_for_ticker(
+                        t["ticker"], t, target_date=target_date
+                    )
+                gc.collect()
 
         # Phase 2: 종목별 뉴스 + Gemini 분석
         # Fetch Gmail memos once before the per-stock loop (avoids repeated IMAP connections)
