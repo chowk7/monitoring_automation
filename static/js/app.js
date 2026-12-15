@@ -124,6 +124,8 @@ document.addEventListener("DOMContentLoaded", () => {
     let currentEventSource = null;
     let currentTickers = [];
     let analysisRunId = 0;
+    // 이메일 복붙 양식(미리보기 + 클립보드)의 글꼴 크기 — 전부 이 값으로 통일
+    const EMAIL_COPY_FONT_SIZE = "10pt";
 
     const CLIENT_ANALYSIS_BATCH_SIZE = 25;
 
@@ -1090,9 +1092,10 @@ document.addEventListener("DOMContentLoaded", () => {
                 const chgHtml = r.change_pct < 0
                     ? `<span style="color:rgb(255,0,0)">${chgVal}</span>`
                     : `<span style="color:rgb(0,0,255)">${chgVal}</span>`;
-                tableRows.push(`<tr><td style="border:none; vertical-align:top; white-space:nowrap; padding:2px 8px 2px 0; color:#333;">- ${escapeHtml(r.name)} (${chgHtml}) :</td><td style="border:none; vertical-align:top; padding:2px 0; color:#333;">${analysis}</td></tr>`);
+                // 붙여넣는 곳(Outlook 등)이 표 안에서 글꼴 크기를 상속하지 않는 경우가 있어 칸마다 10pt 지정
+                tableRows.push(`<tr><td style="border:none; vertical-align:top; white-space:nowrap; padding:2px 8px 2px 0; color:#333; font-size:${EMAIL_COPY_FONT_SIZE};">- ${escapeHtml(r.name)} (${chgHtml}) :</td><td style="border:none; vertical-align:top; padding:2px 0; color:#333; font-size:${EMAIL_COPY_FONT_SIZE};">${analysis}</td></tr>`);
             }
-            lines.push('<table style="border-collapse:collapse; border:none; font-family:\'맑은고딕\',Malgun Gothic,Arial,sans-serif; font-size:10.5pt; width:100%;">' + tableRows.join("") + "</table>");
+            lines.push(`<table style="border-collapse:collapse; border:none; font-family:'맑은고딕',Malgun Gothic,Arial,sans-serif; font-size:${EMAIL_COPY_FONT_SIZE}; width:100%;">` + tableRows.join("") + "</table>");
         }
 
         return lines.join("<br>");
@@ -1239,7 +1242,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
             // Build rich HTML clipboard content
             const innerHtml = preview.innerHTML;
-            const clipboardHtml = `<div style="font-family:'맑은고딕',Malgun Gothic,Arial,sans-serif;font-size:10pt;background:transparent;color:#000000;">${innerHtml}</div>`;
+            const clipboardHtml = `<div style="font-family:'맑은고딕',Malgun Gothic,Arial,sans-serif;font-size:${EMAIL_COPY_FONT_SIZE};background:transparent;color:#000000;">${innerHtml}</div>`;
             const plainText = preview.dataset.plainText || preview.textContent || "";
 
             try {
